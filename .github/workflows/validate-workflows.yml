@@ -27,6 +27,9 @@ jobs:
             .github/workflows/terraform-java-app-service.yml \
             .github/workflows/azure-webapp-zip-deploy.yml \
             .github/workflows/azure-app-service-slot-swap-recovery-preflight.yml \
+            .github/workflows/terraform-ci.yml \
+            .github/workflows/terraform-plan.yml \
+            .github/workflows/terraform-apply.yml \
             .github/workflows/spa-app-service-pr-preview.yml \
             .github/workflows/spa-app-service-pr-preview-cleanup.yml \
             .github/workflows/spa-app-service-pr-preview-orphan-cleanup.yml \

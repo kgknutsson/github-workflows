@@ -54,8 +54,15 @@ on:
       AZURE_TENANT_ID:
         required: true
 
+    outputs:
+      summary:
+        description: The apply output as Markdown, cut at 60000 characters. The caller can post it as a comment.
+        value: ${{ jobs.apply.outputs.summary }}
+
 jobs:
   apply:
+    outputs:
+      summary: ${{ steps.summary.outputs.text }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     environment: ${{ inputs.environment }}
@@ -147,8 +154,24 @@ jobs:
             echo '```'
             cat "$WORK_DIR/tf_apply_output.txt"
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > "${RUNNER_TEMP}/terraform-summary.md"
+          cat "${RUNNER_TEMP}/terraform-summary.md" >> "$GITHUB_STEP_SUMMARY"
           rm -f "$WORK_DIR/tfplan" "$WORK_DIR/tf_apply_output.txt"
+
+      - name: Export summary
+        id: summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Cap the text so a caller can post it as a pull request comment (limit 65536 characters).
+          body="$(head -c 60000 "${RUNNER_TEMP}/terraform-summary.md")"
+          delimiter="ghadelimiter_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            printf 'text<<%s\n' "$delimiter"
+            printf '%s\n' "$body"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+          rm -f "${RUNNER_TEMP}/terraform-summary.md"
 
       - name: Upload Terraform outputs
         if: inputs.upload_outputs

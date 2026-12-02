@@ -100,6 +100,42 @@ Apply retries the plan up to 10 times when the state lock is busy, then applies 
 
 Set `upload_outputs: true` on apply to upload `terraform output -json` as artifact `terraform-output`. Sensitive output values are removed before upload. The artifact remains readable by repository readers.
 
+## Summary output and pull request comments
+
+`terraform-plan.yml` and `terraform-apply.yml` have the output `summary`. It holds the same Markdown as the job summary, cut at 60000 characters. The workflows do not post comments, because a reusable job cannot ask for `pull-requests: write` without breaking callers that do not grant it. A caller job that has that permission can post the text:
+
+```yaml
+jobs:
+  plan:
+    permissions:
+      id-token: write
+      contents: read
+    uses: kgknutsson/github-workflows/.github/workflows/terraform-plan.yml@dev
+    with:
+      environment: develop
+    secrets: inherit
+
+  comment:
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # tag: v7.0.1
+        env:
+          SUMMARY: ${{ needs.plan.outputs.summary }}
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: process.env.SUMMARY,
+            });
+```
+
+GitHub drops a job output that contains a masked secret value. Terraform hides sensitive values in a plan, so this is rare.
+
 ## What stays separate
 
 `terraform-java-app-service.yml` still deploys a Java app. It uses `gitops-apply-terraform` and can swap slots. Do not replace that workflow with these three.
