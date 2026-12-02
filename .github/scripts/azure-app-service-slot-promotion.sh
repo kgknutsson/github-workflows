@@ -194,6 +194,67 @@ resolve_production_health_url() {
   printf 'https://%s%s' "$prod_host" "$health_path"
 }
 
+# Send the optional health check header on staging and production health requests only.
+# USE_HEALTH_HEADER is a dynamic local set by the staging and production health commands.
+# The smoke test URL is caller supplied and never receives the header.
+health_header_enabled() {
+  [[ "${USE_HEALTH_HEADER:-false}" == "true" \
+    && -n "${HEALTH_CHECK_HEADER_NAME:-}" \
+    && -n "${HEALTH_CHECK_HEADER_VALUE:-}" ]]
+}
+
+require_https_for_health_header() {
+  local url="$1"
+  if health_header_enabled && [[ "$url" != https://* ]]; then
+    echo "::error::Refusing to send the health check header over a URL that is not https." >&2
+    exit 1
+  fi
+}
+
+curl_health_status() {
+  local timeout="$1"
+  local url="$2"
+  local -a header_args=()
+  if health_header_enabled; then
+    header_args=(-H "${HEALTH_CHECK_HEADER_NAME}: ${HEALTH_CHECK_HEADER_VALUE}")
+  fi
+  curl -sS -m "$timeout" -o /dev/null -w '%{http_code}' ${header_args[@]+"${header_args[@]}"} "$url"
+}
+
+cmd_health_header_load() {
+  require_var HEALTH_CHECK_HEADER_NAME
+  require_var GITHUB_ENV
+  local value="${HEALTH_CHECK_HEADER_VALUE:-}"
+  if [[ -z "$value" && -n "${HEALTH_CHECK_HEADER_KEY_VAULT_SECRET:-}" ]]; then
+    require_var HEALTH_CHECK_HEADER_KEY_VAULT_NAME
+    if ! value="$(az keyvault secret show \
+      --vault-name "$HEALTH_CHECK_HEADER_KEY_VAULT_NAME" \
+      --name "$HEALTH_CHECK_HEADER_KEY_VAULT_SECRET" \
+      --query value \
+      --output tsv)"; then
+      echo "::error::Could not read the health check header value from Key Vault."
+      exit 1
+    fi
+  fi
+  if [[ -z "$value" ]]; then
+    echo "::error::health-check-header-name is set, but no header value is available. Pass the HEALTH_CHECK_HEADER_VALUE secret or set health-check-header-key-vault-secret."
+    exit 1
+  fi
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    echo "::error::The health check header value must be a single line."
+    exit 1
+  fi
+  echo "::add-mask::${value}"
+  local delimiter
+  delimiter="ghadelimiter_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  {
+    printf 'HEALTH_CHECK_HEADER_VALUE<<%s\n' "$delimiter"
+    printf '%s\n' "$value"
+    printf '%s\n' "$delimiter"
+  } >>"$GITHUB_ENV"
+  echo "Loaded the health check header value for ${HEALTH_CHECK_HEADER_NAME}."
+}
+
 wait_for_http() {
   local url="$1"
   local max_wait="$2"
@@ -213,7 +274,7 @@ wait_for_http() {
     curl_timeout=30
     [[ "$curl_timeout" -le "$remaining" ]] || curl_timeout="$remaining"
     set +e
-    status="$(curl -sS -m "$curl_timeout" -o /dev/null -w '%{http_code}' "$url")"
+    status="$(curl_health_status "$curl_timeout" "$url")"
     curl_exit=$?
     set -e
     if [[ "$curl_exit" -eq 0 && "$status" == "$expected" ]]; then
@@ -253,7 +314,7 @@ wait_for_http_attempts() {
   echo "Waiting for ${label}: ${url} (expect HTTP ${expected}, ${attempts} attempts, ${request_timeout}s each)"
   for i in $(seq 1 "$attempts"); do
     set +e
-    status="$(curl -sS -m "$request_timeout" -o /dev/null -w '%{http_code}' "$url")"
+    status="$(curl_health_status "$request_timeout" "$url")"
     curl_exit=$?
     set -e
     if [[ "$curl_exit" -eq 0 && "$status" == "$expected" ]]; then
@@ -271,7 +332,9 @@ wait_for_http_attempts() {
 
 cmd_staging_health() {
   local url
+  local USE_HEALTH_HEADER=true
   url="$(resolve_staging_health_url)"
+  require_https_for_health_header "$url"
   if [[ -n "${STAGING_HEALTH_ATTEMPTS:-}" ]]; then
     wait_for_http_attempts "$url" "$STAGING_HEALTH_ATTEMPTS" "${HEALTH_REQUEST_TIMEOUT_SECONDS:-10}" "${POLL_INTERVAL_SECONDS:-10}" "Staging health check"
     return
@@ -283,7 +346,9 @@ cmd_staging_health() {
 
 cmd_production_health() {
   local url
+  local USE_HEALTH_HEADER=true
   url="$(resolve_production_health_url)"
+  require_https_for_health_header "$url"
   if [[ -n "${PRODUCTION_HEALTH_ATTEMPTS:-}" ]]; then
     wait_for_http_attempts "$url" "$PRODUCTION_HEALTH_ATTEMPTS" "${HEALTH_REQUEST_TIMEOUT_SECONDS:-10}" "${POLL_INTERVAL_SECONDS:-10}" "Production health check"
     return
@@ -944,7 +1009,7 @@ cmd_lock_release() {
 }
 
 usage() {
-  echo "Usage: $0 {autoswap-check|warmup-settings-check|slot-start|slot-stop|staging-health|promote|production-health|smoke-test|rollback-swap|lock-acquire|lock-release|deploy-busy}" >&2
+  echo "Usage: $0 {autoswap-check|warmup-settings-check|health-header-load|slot-start|slot-stop|staging-health|promote|production-health|smoke-test|rollback-swap|lock-acquire|lock-release|deploy-busy}" >&2
   exit 1
 }
 
@@ -953,6 +1018,7 @@ main() {
   case "$1" in
     autoswap-check) cmd_autoswap_check ;;
     warmup-settings-check) cmd_warmup_settings_check ;;
+    health-header-load) cmd_health_header_load ;;
     slot-start) cmd_slot_start ;;
     slot-stop) cmd_slot_stop ;;
     staging-health) cmd_staging_health ;;

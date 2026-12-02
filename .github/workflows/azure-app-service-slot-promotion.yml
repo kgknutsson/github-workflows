@@ -79,6 +79,28 @@ on:
         type: string
         required: false
         default: '200'
+      health-check-header-name:
+        description: >-
+          Optional HTTP header name (for example x-readiness-token) sent on the staging
+          and production health checks. The smoke test never receives it. The value comes from
+          the HEALTH_CHECK_HEADER_VALUE secret or from Key Vault. Empty sends no header.
+        type: string
+        required: false
+        default: ''
+      health-check-header-key-vault-secret:
+        description: >-
+          Optional Key Vault secret name that holds the header value. Used only when the
+          HEALTH_CHECK_HEADER_VALUE secret is empty. The job reads it after Azure login.
+        type: string
+        required: false
+        default: ''
+      health-check-header-key-vault-name:
+        description: >-
+          Key Vault that holds health-check-header-key-vault-secret. When empty, the job
+          uses the AZURE_KEY_VAULT_NAME secret.
+        type: string
+        required: false
+        default: ''
       smoke-test-url:
         description: Optional URL to verify after production health passes.
         type: string
@@ -163,6 +185,12 @@ on:
       AZURE_SUBSCRIPTION_ID:
         required: false
       AZURE_WEBAPP_NAME:
+        required: false
+      AZURE_KEY_VAULT_NAME:
+        description: Key Vault name used when health-check-header-key-vault-name is empty.
+        required: false
+      HEALTH_CHECK_HEADER_VALUE:
+        description: Optional value for health-check-header-name.
         required: false
     outputs:
       promotion-client-request-id:
@@ -266,6 +294,16 @@ jobs:
           tenant-id: ${{ secrets.TENANT_ID || secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
 
+      - name: Load health check header value
+        if: inputs.health-check-header-name != ''
+        shell: bash
+        env:
+          HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
+          HEALTH_CHECK_HEADER_VALUE: ${{ secrets.HEALTH_CHECK_HEADER_VALUE }}
+          HEALTH_CHECK_HEADER_KEY_VAULT_SECRET: ${{ inputs.health-check-header-key-vault-secret }}
+          HEALTH_CHECK_HEADER_KEY_VAULT_NAME: ${{ inputs.health-check-header-key-vault-name || secrets.AZURE_KEY_VAULT_NAME }}
+        run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh health-header-load
+
       - name: Create slot lock identity
         id: lock_id
         shell: bash
@@ -348,6 +386,7 @@ jobs:
           HEALTH_CHECK_URL: ${{ inputs.health-check-url }}
           HEALTH_CHECK_PATH: ${{ inputs.health-check-path }}
           EXPECTED_HTTP_STATUS: ${{ inputs.expected-http-status }}
+          HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
           STAGING_HEALTH_MAX_WAIT_SECONDS: ${{ inputs.staging-health-max-wait-seconds }}
           POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
         run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh staging-health
@@ -375,6 +414,7 @@ jobs:
           PRODUCTION_HEALTH_CHECK_URL: ${{ inputs.production-health-check-url }}
           PRODUCTION_HEALTH_CHECK_PATH: ${{ inputs.production-health-check-path }}
           EXPECTED_HTTP_STATUS: ${{ inputs.expected-http-status }}
+          HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
           PRODUCTION_HEALTH_MAX_WAIT_SECONDS: ${{ inputs.production-health-max-wait-seconds }}
           POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
         run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh production-health

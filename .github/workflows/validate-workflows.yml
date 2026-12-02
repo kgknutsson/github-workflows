@@ -56,3 +56,8 @@ jobs:
         run: |
           bash .github/scripts/test-azure-app-service-slot-lifecycle.sh
           bash .github/scripts/test-azure-app-service-slot-warmup-settings.sh
+
+      - name: Verify health check header behavior
+        run: |
+          bash -n .github/scripts/test-azure-app-service-health-header.sh
+          bash .github/scripts/test-azure-app-service-health-header.sh

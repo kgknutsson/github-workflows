@@ -20,6 +20,25 @@ For recovery metadata, cron wrappers, and guard patterns see [slot-swap-guards-a
 | Warmup settings | Optional. Set `swap-warmup-ping-path` to read warmup app settings on both slots and fail before swap on mismatch. Empty inputs keep the previous behavior. |
 
 
+## Authenticated health checks
+
+Some apps protect the health path with a header, for example `x-readiness-token`. Set `health-check-header-name` to send that header on the staging health check and the production health check. The smoke test never receives the header. The workflow refuses to send the header over a URL that is not `https`.
+
+The header value comes from one of these sources, in this order:
+
+1. The `HEALTH_CHECK_HEADER_VALUE` secret.
+2. The Key Vault secret named in `health-check-header-key-vault-secret`. The job reads it after Azure login. The vault is `health-check-header-key-vault-name`, or the `AZURE_KEY_VAULT_NAME` secret when that input is empty. The Azure identity needs the `Key Vault Secrets User` role on the vault.
+
+The job masks the value and passes it to the later steps through `GITHUB_ENV`. The value is not an output. Empty `health-check-header-name` sends no header and keeps the previous behavior.
+
+```yaml
+    with:
+      health-check-path: /api/readiness
+      production-health-check-path: /api/readiness
+      health-check-header-name: x-readiness-token
+      health-check-header-key-vault-secret: slot-swap-health-token
+```
+
 ## Swap warmup settings
 
 Azure slot swap pings every worker. The default ping path is `/`. A path that queries a database can miss the ping deadline. The platform error is `the 'staging' slot did not respond to http ping`.
