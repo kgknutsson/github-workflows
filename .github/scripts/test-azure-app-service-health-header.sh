@@ -30,6 +30,8 @@ chmod +x "${work_dir}/az"
 
 export PATH="${work_dir}:${PATH}"
 export CURL_LOG="${work_dir}/curl.log"
+export WEBAPP_NAME=test-app
+export RESOURCE_GROUP=test-rg
 export EXPECTED_HTTP_STATUS=200
 export STAGING_HEALTH_MAX_WAIT_SECONDS=5
 export PRODUCTION_HEALTH_MAX_WAIT_SECONDS=5
