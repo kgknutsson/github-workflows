@@ -139,6 +139,12 @@ jobs:
 
 - **409 / 04026**: Fail closed. No retry swap. Do not infer success from a second swap attempt.
 - **Production health failure after swap**: Runs `rollback-swap` (CLI swap staging back to production) when ARM promote succeeded but production health failed.
+- **Cancel or unconfirmed result after the swap request**: The promote step writes the request (client request id, start time, operation URL) to `${RUNNER_TEMP}/slot-swap-state.env` before it calls ARM. A cancel skips the rollback step because `failure()` is false. The `Reconcile slot swap after cancel or unconfirmed result` step then runs with `always()`. It reads the real result from the operation URL, then from the activity log by client request id.
+  - Swap completed and production healthy: no change.
+  - Swap completed and production unhealthy: swaps back, then fails the step.
+  - Swap failed or Azure refused the request (HTTP 4xx): no change.
+  - No confirmed result within 150 seconds: fails with an error and does not swap. Check the slots manually.
+  - The step needs the runner to stay alive. A runner loss or a force cancel skips it. Use the recovery preflight for that case.
 - **Client timeout on ARM POST**: Reconcile via async polling and activity-log correlation only. No blind second swap.
 - **Deadline**: `promotion-max-wait-seconds` caps the whole promotion window. Each HTTP call uses the remaining time.
 - **`manage_deploy_slot_lifecycle`**: Stops the staging slot only after the ARM swap and the production health check both succeed. A failed deploy, a failed health check, or a rollback leaves the staging slot running.

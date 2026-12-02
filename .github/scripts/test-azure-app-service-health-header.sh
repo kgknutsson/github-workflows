@@ -134,4 +134,97 @@ if GITHUB_ENV="$github_env" HEALTH_CHECK_HEADER_NAME="x-test-token" \
   fail "The loader accepted a missing value."
 fi
 
+# Reconcile after a cancel: rollback only when the swap completed and production is unhealthy.
+rc_dir="$(mktemp -d)"
+cat >"${rc_dir}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w | -H | --max-time | --connect-timeout) shift 2 ;;
+    -sS | -L) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [[ "$url" == *operations* ]]; then
+  [[ -z "$out" ]] || printf '%s' "${POLL_BODY:-}" >"$out"
+  printf '200'
+else
+  printf '%s' "${HEALTH_STATUS:-200}"
+fi
+EOF
+cat >"${rc_dir}/az" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${AZ_LOG:?}"
+case "${1:-} ${2:-}" in
+  "account get-access-token") printf 'arm-token\n' ;;
+  "monitor activity-log") printf '[]' ;;
+  "webapp deployment") exit 0 ;;
+  *) echo "unexpected az invocation: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "${rc_dir}/curl" "${rc_dir}/az"
+
+export AZ_LOG="${rc_dir}/az.log"
+export SWAP_STATE_FILE="${rc_dir}/swap-state.env"
+export RECONCILE_MAX_WAIT_SECONDS=3
+export RECONCILE_HEALTH_WAIT_SECONDS=2
+export PRODUCTION_HEALTH_CHECK_URL="https://prod.example.test/api/readiness"
+
+run_reconcile() {
+  env PATH="${rc_dir}:${PATH}" POLL_BODY="${1:-}" HEALTH_STATUS="${2:-200}" \
+    bash "$promotion_script" reconcile-swap 2>&1
+}
+write_state() {
+  printf 'client_request_id=req-1\nswap_started_at=2026-01-01T00:00:00Z\npoll_url=%s\nrejected=%s\n' "$1" "${2:-false}" >"$SWAP_STATE_FILE"
+}
+
+# No recorded request: nothing to do.
+rm -f "$SWAP_STATE_FILE"
+: >"$AZ_LOG"
+out="$(run_reconcile)" || fail "Reconcile failed without a recorded request."
+grep -Fq "Nothing to reconcile" <<<"$out" || fail "Reconcile did not report an empty state."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped without a recorded request."; fi
+
+# Rejected request: nothing to do.
+write_state "" true
+: >"$AZ_LOG"
+out="$(run_reconcile)" || fail "Reconcile failed after a rejected request."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped after a rejected request."; fi
+
+# Swap failed: no rollback.
+write_state "https://management.azure.test/operations/1"
+: >"$AZ_LOG"
+out="$(run_reconcile '{"status":"Failed"}')" || fail "Reconcile failed after a failed swap."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped back after a failed swap."; fi
+
+# Swap succeeded and production is healthy: no rollback.
+write_state "https://management.azure.test/operations/1"
+: >"$AZ_LOG"
+out="$(run_reconcile '{"status":"Succeeded"}' 200)" || fail "Reconcile failed for a healthy production."
+grep -Fq "No rollback is needed" <<<"$out" || fail "Reconcile did not report a healthy production."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped back although production was healthy."; fi
+
+# Swap succeeded and production is unhealthy: roll back and fail the step.
+write_state "https://management.azure.test/operations/1"
+: >"$AZ_LOG"
+if out="$(run_reconcile '{"status":"Succeeded"}' 503)"; then
+  fail "Reconcile did not fail after a rollback."
+fi
+grep -Fq "deployment slot swap" "$AZ_LOG" || fail "Reconcile did not swap back an unhealthy production."
+
+# No confirmed result: fail and never swap.
+write_state "https://management.azure.test/operations/1"
+: >"$AZ_LOG"
+if out="$(run_reconcile '{"status":"InProgress"}')"; then
+  fail "Reconcile passed without a confirmed result."
+fi
+grep -Fq "Could not confirm" <<<"$out" || fail "Reconcile did not report an unconfirmed result."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped without a confirmed result."; fi
+rm -rf "$rc_dir"
+
 echo "Health check header behavior is correct."
