@@ -224,6 +224,10 @@ curl_health_status() {
 cmd_health_header_load() {
   require_var HEALTH_CHECK_HEADER_NAME
   require_var GITHUB_ENV
+  if [[ ! "$HEALTH_CHECK_HEADER_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "::error::health-check-header-name must be a valid HTTP header name."
+    exit 1
+  fi
   local value="${HEALTH_CHECK_HEADER_VALUE:-}"
   if [[ -z "$value" && -n "${HEALTH_CHECK_HEADER_KEY_VAULT_SECRET:-}" ]]; then
     require_var HEALTH_CHECK_HEADER_KEY_VAULT_NAME

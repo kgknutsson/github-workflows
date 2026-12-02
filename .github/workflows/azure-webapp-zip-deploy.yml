@@ -122,6 +122,44 @@ jobs:
           name: ${{ inputs.package-artifact-name }}
           path: .webapp-package
 
+      - name: Load health check header value
+        if: inputs.health-check-header-name != ''
+        shell: bash
+        env:
+          HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
+          HEALTH_CHECK_HEADER_VALUE_INPUT: ${{ secrets.HEALTH_CHECK_HEADER_VALUE }}
+          KEY_VAULT_SECRET: ${{ inputs.health-check-header-key-vault-secret }}
+          KEY_VAULT_NAME: ${{ inputs.health-check-header-key-vault-name || secrets.AZURE_KEY_VAULT_NAME }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEALTH_CHECK_HEADER_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::health-check-header-name must be a valid HTTP header name."
+            exit 1
+          fi
+          value="${HEALTH_CHECK_HEADER_VALUE_INPUT:-}"
+          if [[ -z "$value" && -n "$KEY_VAULT_SECRET" ]]; then
+            if [[ -z "$KEY_VAULT_NAME" ]]; then
+              echo "::error::No Key Vault name is available for the health check header value."
+              exit 1
+            fi
+            value="$(az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$KEY_VAULT_SECRET" --query value --output tsv)"
+          fi
+          if [[ -z "$value" ]]; then
+            echo "::error::health-check-header-name is set, but no header value is available."
+            exit 1
+          fi
+          if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+            echo "::error::The health check header value must be a single line."
+            exit 1
+          fi
+          echo "::add-mask::${value}"
+          delimiter="ghadelimiter_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            printf 'HEALTH_CHECK_HEADER_VALUE<<%s\n' "$delimiter"
+            printf '%s\n' "$value"
+            printf '%s\n' "$delimiter"
+          } >>"$GITHUB_ENV"
+
       - name: Deploy package
         shell: bash
         env:
@@ -146,39 +184,6 @@ jobs:
               --type zip \
               --slot "$DEPLOYMENT_SLOT"
           fi
-
-      - name: Load health check header value
-        if: inputs.health-check-header-name != ''
-        shell: bash
-        env:
-          HEALTH_CHECK_HEADER_VALUE_INPUT: ${{ secrets.HEALTH_CHECK_HEADER_VALUE }}
-          KEY_VAULT_SECRET: ${{ inputs.health-check-header-key-vault-secret }}
-          KEY_VAULT_NAME: ${{ inputs.health-check-header-key-vault-name || secrets.AZURE_KEY_VAULT_NAME }}
-        run: |
-          set -euo pipefail
-          value="${HEALTH_CHECK_HEADER_VALUE_INPUT:-}"
-          if [[ -z "$value" && -n "$KEY_VAULT_SECRET" ]]; then
-            if [[ -z "$KEY_VAULT_NAME" ]]; then
-              echo "::error::No Key Vault name is available for the health check header value."
-              exit 1
-            fi
-            value="$(az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$KEY_VAULT_SECRET" --query value --output tsv)"
-          fi
-          if [[ -z "$value" ]]; then
-            echo "::error::health-check-header-name is set, but no header value is available."
-            exit 1
-          fi
-          if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
-            echo "::error::The health check header value must be a single line."
-            exit 1
-          fi
-          echo "::add-mask::${value}"
-          delimiter="ghadelimiter_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-          {
-            printf 'HEALTH_CHECK_HEADER_VALUE<<%s\n' "$delimiter"
-            printf '%s\n' "$value"
-            printf '%s\n' "$delimiter"
-          } >>"$GITHUB_ENV"
 
       - name: Verify deployment health
         shell: bash

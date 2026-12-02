@@ -116,6 +116,17 @@ GITHUB_ENV="$github_env" \
   bash "$promotion_script" health-header-load >/dev/null
 grep -Fq "explicit-token" "$github_env" || fail "The secret value did not take precedence."
 
+# A header name that could split the request is refused.
+: >"$github_env"
+if GITHUB_ENV="$github_env" HEALTH_CHECK_HEADER_NAME=$'x-test: injected\nx-evil' \
+  HEALTH_CHECK_HEADER_VALUE="secret-value" \
+  bash "$promotion_script" health-header-load >/dev/null 2>&1; then
+  fail "The loader accepted an invalid header name."
+fi
+if grep -Fq "secret-value" "$github_env"; then
+  fail "The loader wrote a value for an invalid header name."
+fi
+
 # A missing value fails.
 : >"$github_env"
 if GITHUB_ENV="$github_env" HEALTH_CHECK_HEADER_NAME="x-test-token" \

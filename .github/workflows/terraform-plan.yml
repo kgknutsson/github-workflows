@@ -134,7 +134,8 @@ jobs:
         run: |
           set -euo pipefail
           # Cap the text so a caller can post it as a pull request comment (limit 65536 characters).
-          body="$(head -c 60000 "${RUNNER_TEMP}/terraform-summary.md")"
+          # head cuts bytes. iconv -c drops a UTF-8 sequence that the cut split.
+          body="$(head -c 60000 "${RUNNER_TEMP}/terraform-summary.md" | iconv -c -f UTF-8 -t UTF-8)"
           delimiter="ghadelimiter_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
           {
             printf 'text<<%s\n' "$delimiter"
