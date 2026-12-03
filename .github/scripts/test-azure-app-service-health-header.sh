@@ -162,7 +162,7 @@ set -euo pipefail
 printf '%s\n' "$*" >>"${AZ_LOG:?}"
 case "${1:-} ${2:-}" in
   "account get-access-token") printf 'arm-token\n' ;;
-  "monitor activity-log") printf '[]' ;;
+  "monitor activity-log") printf '%s' "${ACTIVITY_JSON:-[]}" ;;
   "webapp deployment") exit 0 ;;
   *) echo "unexpected az invocation: $*" >&2; exit 1 ;;
 esac
@@ -176,7 +176,7 @@ export RECONCILE_HEALTH_WAIT_SECONDS=2
 export PRODUCTION_HEALTH_CHECK_URL="https://prod.example.test/api/readiness"
 
 run_reconcile() {
-  env PATH="${rc_dir}:${PATH}" POLL_BODY="${1:-}" HEALTH_STATUS="${2:-200}" \
+  env PATH="${rc_dir}:${PATH}" POLL_BODY="${1:-}" HEALTH_STATUS="${2:-200}" ACTIVITY_JSON="${3:-[]}" \
     bash "$promotion_script" reconcile-swap 2>&1
 }
 write_state() {
@@ -225,6 +225,40 @@ if out="$(run_reconcile '{"status":"InProgress"}')"; then
 fi
 grep -Fq "Could not confirm" <<<"$out" || fail "Reconcile did not report an unconfirmed result."
 if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped without a confirmed result."; fi
+# Activity-log fallback: the operation URL is absent, so the client request id decides.
+swap_op='"operationName":{"value":"Microsoft.Web/sites/slots/slotsswap/action"}'
+activity_for() {
+  printf '[{%s,"correlationId":"c1","httpRequest":{"clientRequestId":"%s"},"status":{"value":"Started"},"eventTimestamp":"2026-01-01T00:00:01Z"},{%s,"correlationId":"c1","status":{"value":"%s"},"eventTimestamp":"2026-01-01T00:00:30Z"}]' \
+    "$swap_op" "$1" "$swap_op" "$2"
+}
+
+write_state ""
+: >"$AZ_LOG"
+out="$(run_reconcile '' 200 "$(activity_for req-1 Succeeded)")" || fail "Reconcile failed for a healthy production from the activity log."
+grep -Fq "Azure confirms that the slot swap completed" <<<"$out" || fail "Reconcile did not read the swap result from the activity log."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped back although production was healthy (activity log)."; fi
+
+write_state ""
+: >"$AZ_LOG"
+if out="$(run_reconcile '' 503 "$(activity_for req-1 Succeeded)")"; then
+  fail "Reconcile did not fail after a rollback (activity log)."
+fi
+grep -Fq "deployment slot swap" "$AZ_LOG" || fail "Reconcile did not swap back an unhealthy production (activity log)."
+
+write_state ""
+: >"$AZ_LOG"
+out="$(run_reconcile '' 200 "$(activity_for req-1 Failed)")" || fail "Reconcile failed after a failed swap (activity log)."
+grep -Fq "did not complete" <<<"$out" || fail "Reconcile did not report a failed swap (activity log)."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped back after a failed swap (activity log)."; fi
+
+# A swap with another client request id is not ours: fail closed.
+write_state ""
+: >"$AZ_LOG"
+if out="$(run_reconcile '' 200 "$(activity_for other-request Succeeded)")"; then
+  fail "Reconcile accepted a swap from another request."
+fi
+grep -Fq "Could not confirm" <<<"$out" || fail "Reconcile did not report an unconfirmed result for another request."
+if grep -Fq "deployment slot swap" "$AZ_LOG"; then fail "Reconcile swapped back for another request."; fi
 rm -rf "$rc_dir"
 
 echo "Health check header behavior is correct."

@@ -436,7 +436,7 @@ jobs:
       - name: Reconcile slot swap after cancel or unconfirmed result
         id: reconcile
         if: always() && steps.arm_promote.outcome != 'skipped' && steps.production_health.outcome != 'success' && steps.rollback.outcome == 'skipped'
-        timeout-minutes: 8
+        timeout-minutes: 30
         shell: bash
         env:
           WEBAPP_NAME: ${{ inputs.webapp-name || secrets.AZURE_WEBAPP_NAME }}
@@ -448,6 +448,7 @@ jobs:
           PRODUCTION_HEALTH_CHECK_PATH: ${{ inputs.production-health-check-path }}
           EXPECTED_HTTP_STATUS: ${{ inputs.expected-http-status }}
           HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
+          PRODUCTION_HEALTH_MAX_WAIT_SECONDS: ${{ inputs.production-health-max-wait-seconds }}
           POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
         run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh reconcile-swap
 

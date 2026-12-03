@@ -526,7 +526,7 @@ read_swap_state() {
 # Print one word on stdout: succeeded, failed or unknown. Progress goes to stderr.
 reconcile_swap_outcome() {
   local client_request_id="$1" swap_started_at="$2" poll_url="$3" max_wait="$4" poll_interval="$5"
-  local work_dir deadline now remaining query_budget token="" body_file status_file result=""
+  local work_dir deadline now remaining query_budget poll_budget token="" body_file status_file result=""
   work_dir="$(mktemp -d)"
   body_file="${work_dir}/poll-body"
   status_file="${work_dir}/poll-status"
@@ -537,7 +537,10 @@ reconcile_swap_outcome() {
     if [[ -n "$poll_url" && -n "$token" ]]; then
       : >"$body_file"
       : >"$status_file"
-      curl -sS -L --connect-timeout 10 --max-time 20 \
+      poll_budget=$(( deadline - $(monotonic_seconds) ))
+      [[ "$poll_budget" -ge 1 ]] || poll_budget=1
+      [[ "$poll_budget" -le 20 ]] || poll_budget=20
+      curl -sS -L --connect-timeout 10 --max-time "$poll_budget" \
         -H "Authorization: Bearer ${token}" -H "Accept: application/json" \
         -o "$body_file" -w '%{http_code}' "$poll_url" >"$status_file" 2>/dev/null || true
       if [[ "$(cat "$status_file" 2>/dev/null || true)" == "200" ]]; then
@@ -654,7 +657,9 @@ cmd_reconcile_swap() {
     return 0
   fi
   local max_wait="${RECONCILE_MAX_WAIT_SECONDS:-150}"
-  local health_wait="${RECONCILE_HEALTH_WAIT_SECONDS:-90}"
+  # The workflow passes production-health-max-wait-seconds, so a slow start gets the same
+  # window as the normal check and is not swapped back by mistake.
+  local health_wait="${RECONCILE_HEALTH_WAIT_SECONDS:-${PRODUCTION_HEALTH_MAX_WAIT_SECONDS:-600}}"
   local poll_interval="${POLL_INTERVAL_SECONDS:-15}"
   local name
   for name in max_wait health_wait poll_interval; do
