@@ -27,6 +27,9 @@ jobs:
             .github/workflows/terraform-java-app-service.yml \
             .github/workflows/azure-webapp-zip-deploy.yml \
             .github/workflows/azure-app-service-slot-swap-recovery-preflight.yml \
+            .github/workflows/terraform-ci.yml \
+            .github/workflows/terraform-plan.yml \
+            .github/workflows/terraform-apply.yml \
             .github/workflows/spa-app-service-pr-preview.yml \
             .github/workflows/spa-app-service-pr-preview-cleanup.yml \
             .github/workflows/spa-app-service-pr-preview-orphan-cleanup.yml \
@@ -56,3 +59,8 @@ jobs:
         run: |
           bash .github/scripts/test-azure-app-service-slot-lifecycle.sh
           bash .github/scripts/test-azure-app-service-slot-warmup-settings.sh
+
+      - name: Verify health check header behavior
+        run: |
+          bash -n .github/scripts/test-azure-app-service-health-header.sh
+          bash .github/scripts/test-azure-app-service-health-header.sh

@@ -49,8 +49,15 @@ on:
       AZURE_TENANT_ID:
         required: true
 
+    outputs:
+      summary:
+        description: The plan as Markdown, cut at 60000 characters. The caller can post it as a comment.
+        value: ${{ jobs.plan.outputs.summary }}
+
 jobs:
   plan:
+    outputs:
+      summary: ${{ steps.summary.outputs.text }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     environment: ${{ inputs.environment }}
@@ -117,5 +124,22 @@ jobs:
             echo '```'
             terraform -chdir="$WORK_DIR" show -no-color tfplan
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > "${RUNNER_TEMP}/terraform-summary.md"
+          cat "${RUNNER_TEMP}/terraform-summary.md" >> "$GITHUB_STEP_SUMMARY"
           rm -f "$WORK_DIR/tfplan"
+
+      - name: Export summary
+        id: summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Cap the text so a caller can post it as a pull request comment (limit 65536 characters).
+          # head cuts bytes. iconv -c drops a UTF-8 sequence that the cut split.
+          body="$(head -c 60000 "${RUNNER_TEMP}/terraform-summary.md" | iconv -c -f UTF-8 -t UTF-8)"
+          delimiter="ghadelimiter_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            printf 'text<<%s\n' "$delimiter"
+            printf '%s\n' "$body"
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+          rm -f "${RUNNER_TEMP}/terraform-summary.md"
