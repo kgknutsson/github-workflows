@@ -526,12 +526,12 @@ read_swap_state() {
 # Print one word on stdout: succeeded, failed or unknown. Progress goes to stderr.
 reconcile_swap_outcome() {
   local client_request_id="$1" swap_started_at="$2" poll_url="$3" max_wait="$4" poll_interval="$5"
-  local work_dir deadline now remaining token="" body_file status_file result=""
+  local work_dir deadline now remaining query_budget token="" body_file status_file result=""
   work_dir="$(mktemp -d)"
   body_file="${work_dir}/poll-body"
   status_file="${work_dir}/poll-status"
   deadline=$(( $(monotonic_seconds) + max_wait ))
-  token="$(az account get-access-token --resource https://management.azure.com/ --query accessToken --output tsv 2>/dev/null || true)"
+  token="$(timeout --signal=TERM "${max_wait}s" az account get-access-token --resource https://management.azure.com/ --query accessToken --output tsv 2>/dev/null || true)"
 
   while true; do
     if [[ -n "$poll_url" && -n "$token" ]]; then
@@ -568,7 +568,10 @@ PY
     fi
 
     if [[ -z "$result" ]]; then
-      result="$(az monitor activity-log list \
+      # Bound the query by the time left so a stalled call cannot pass the deadline.
+      query_budget=$(( deadline - $(monotonic_seconds) ))
+      [[ "$query_budget" -ge 1 ]] || query_budget=1
+      result="$(timeout --signal=TERM "${query_budget}s" az monitor activity-log list \
         --resource-group "$RESOURCE_GROUP" \
         --start-time "$(date -u -d "${swap_started_at} - 5 minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$swap_started_at")" \
         --max-events 200 \
