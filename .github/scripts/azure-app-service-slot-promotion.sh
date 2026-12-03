@@ -502,9 +502,208 @@ cmd_rollback_swap() {
   echo "Rollback swap submitted for ${WEBAPP_NAME}."
 }
 
+# The promote step records the swap request here before it calls ARM. The reconcile step
+# reads it after a cancel or an unconfirmed result. RUNNER_TEMP is local to the job.
+swap_state_file() {
+  printf '%s' "${SWAP_STATE_FILE:-${RUNNER_TEMP:-/tmp}/slot-swap-state.env}"
+}
+
+write_swap_state() {
+  local state_file
+  state_file="$(swap_state_file)"
+  {
+    printf 'client_request_id=%s\n' "$1"
+    printf 'swap_started_at=%s\n' "$2"
+    printf 'poll_url=%s\n' "${3:-}"
+    printf 'rejected=%s\n' "${4:-false}"
+  } >"$state_file"
+}
+
+read_swap_state() {
+  sed -n "s/^$1=//p" "$(swap_state_file)" | tail -n 1 | tr -d '\r'
+}
+
+# Print one word on stdout: succeeded, failed or unknown. Progress goes to stderr.
+reconcile_swap_outcome() {
+  local client_request_id="$1" swap_started_at="$2" poll_url="$3" max_wait="$4" poll_interval="$5"
+  local work_dir deadline now remaining query_budget poll_budget token="" body_file status_file result=""
+  work_dir="$(mktemp -d)"
+  body_file="${work_dir}/poll-body"
+  status_file="${work_dir}/poll-status"
+  deadline=$(( $(monotonic_seconds) + max_wait ))
+  token="$(timeout --signal=TERM "${max_wait}s" az account get-access-token --resource https://management.azure.com/ --query accessToken --output tsv 2>/dev/null || true)"
+
+  while true; do
+    if [[ -n "$poll_url" && -n "$token" ]]; then
+      : >"$body_file"
+      : >"$status_file"
+      poll_budget=$(( deadline - $(monotonic_seconds) ))
+      [[ "$poll_budget" -ge 1 ]] || poll_budget=1
+      [[ "$poll_budget" -le 20 ]] || poll_budget=20
+      curl -sS -L --connect-timeout 10 --max-time "$poll_budget" \
+        -H "Authorization: Bearer ${token}" -H "Accept: application/json" \
+        -o "$body_file" -w '%{http_code}' "$poll_url" >"$status_file" 2>/dev/null || true
+      if [[ "$(cat "$status_file" 2>/dev/null || true)" == "200" ]]; then
+        result="$(python3 - "$body_file" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        payload = json.load(handle)
+except (OSError, json.JSONDecodeError):
+    raise SystemExit(0)
+if not isinstance(payload, dict):
+    raise SystemExit(0)
+status = payload.get("status")
+if not status and isinstance(payload.get("properties"), dict):
+    status = payload["properties"].get("status")
+if not status:
+    status = payload.get("state")
+status = str(status or "").lower()
+if status in ("succeeded", "success", "completed"):
+    print("succeeded")
+elif status in ("failed", "canceled", "cancelled"):
+    print("failed")
+PY
+)"
+      fi
+    fi
+
+    if [[ -z "$result" ]]; then
+      # Bound the query by the time left so a stalled call cannot pass the deadline.
+      query_budget=$(( deadline - $(monotonic_seconds) ))
+      [[ "$query_budget" -ge 1 ]] || query_budget=1
+      result="$(timeout --signal=TERM "${query_budget}s" az monitor activity-log list \
+        --resource-group "$RESOURCE_GROUP" \
+        --start-time "$(date -u -d "${swap_started_at} - 5 minutes" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$swap_started_at")" \
+        --max-events 200 \
+        --output json 2>/dev/null | python3 -c '
+import json
+import sys
+
+client_request_id = sys.argv[1]
+try:
+    events = json.load(sys.stdin)
+except json.JSONDecodeError:
+    raise SystemExit(0)
+if not isinstance(events, list):
+    raise SystemExit(0)
+terminal = {"succeeded": "succeeded", "failed": "failed", "canceled": "failed", "cancelled": "failed"}
+matching = set()
+for event in events:
+    operation = str((event.get("operationName") or {}).get("value") or "").lower().replace("/", "")
+    if "slotsswap" not in operation:
+        continue
+    if (event.get("httpRequest") or {}).get("clientRequestId") == client_request_id:
+        correlation = event.get("correlationId") or event.get("operationId")
+        if correlation:
+            matching.add(correlation)
+found = []
+for event in events:
+    operation = str((event.get("operationName") or {}).get("value") or "").lower().replace("/", "")
+    if "slotsswap" not in operation:
+        continue
+    if (event.get("correlationId") or event.get("operationId")) not in matching:
+        continue
+    status = event.get("status") or {}
+    value = str(status.get("value") or status.get("localizedValue") or "").lower()
+    if value in terminal:
+        found.append((str(event.get("eventTimestamp") or ""), terminal[value]))
+if found:
+    print(max(found)[1])
+' "$client_request_id" || true)"
+    fi
+
+    if [[ -n "$result" ]]; then
+      rm -rf "$work_dir"
+      printf '%s' "$result"
+      return 0
+    fi
+    now="$(monotonic_seconds)"
+    remaining=$(( deadline - now ))
+    if [[ "$remaining" -le 0 ]]; then
+      break
+    fi
+    echo "Waiting for the slot swap result (${remaining}s left)..." >&2
+    [[ "$poll_interval" -le "$remaining" ]] || poll_interval="$remaining"
+    sleep "$poll_interval"
+  done
+  rm -rf "$work_dir"
+  printf 'unknown'
+}
+
+# Run after a cancel or an unconfirmed result. It reads the real swap outcome from Azure.
+# If the swap completed and production is unhealthy, it swaps back. It never guesses.
+cmd_reconcile_swap() {
+  require_var WEBAPP_NAME
+  require_var RESOURCE_GROUP
+  local state_file
+  state_file="$(swap_state_file)"
+  if [[ ! -s "$state_file" ]]; then
+    echo "No slot swap request was recorded on this runner. Nothing to reconcile."
+    return 0
+  fi
+  local client_request_id swap_started_at poll_url
+  client_request_id="$(read_swap_state client_request_id)"
+  swap_started_at="$(read_swap_state swap_started_at)"
+  poll_url="$(read_swap_state poll_url)"
+  if [[ -z "$client_request_id" || -z "$swap_started_at" ]]; then
+    echo "::error::The recorded slot swap state is incomplete. Check ${WEBAPP_NAME} manually."
+    exit 1
+  fi
+  if [[ "$(read_swap_state rejected)" == "true" ]]; then
+    echo "Azure refused the slot swap request. No swap started. Nothing to reconcile."
+    return 0
+  fi
+  local max_wait="${RECONCILE_MAX_WAIT_SECONDS:-150}"
+  # The workflow passes production-health-max-wait-seconds, so a slow start gets the same
+  # window as the normal check and is not swapped back by mistake.
+  local health_wait="${RECONCILE_HEALTH_WAIT_SECONDS:-${PRODUCTION_HEALTH_MAX_WAIT_SECONDS:-600}}"
+  local poll_interval="${POLL_INTERVAL_SECONDS:-15}"
+  local name
+  for name in max_wait health_wait poll_interval; do
+    if ! [[ "${!name}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "::error::${name} must be a positive integer (got '${!name}')."
+      exit 1
+    fi
+  done
+
+  echo "Reconciling the slot swap request ${client_request_id} for ${WEBAPP_NAME}..."
+  local outcome
+  outcome="$(reconcile_swap_outcome "$client_request_id" "$swap_started_at" "$poll_url" "$max_wait" "$poll_interval")"
+  case "$outcome" in
+    failed)
+      echo "Azure reports that the slot swap did not complete. Production was not changed. No rollback is needed."
+      return 0
+      ;;
+    succeeded)
+      echo "Azure confirms that the slot swap completed. Checking production health..."
+      if (PRODUCTION_HEALTH_MAX_WAIT_SECONDS="$health_wait"; cmd_production_health); then
+        echo "Production is healthy after the swap. No rollback is needed."
+        return 0
+      fi
+      echo "::warning::Production is unhealthy after the swap. Rolling back."
+      cmd_rollback_swap
+      if (PRODUCTION_HEALTH_MAX_WAIT_SECONDS="$health_wait"; cmd_production_health); then
+        echo "Production is healthy after the rollback."
+      else
+        echo "::error::Production is still unhealthy after the rollback. Check ${WEBAPP_NAME} manually."
+      fi
+      echo "::error::The slot swap was rolled back because the run ended before production was verified."
+      exit 1
+      ;;
+    *)
+      echo "::error::Could not confirm the slot swap result within ${max_wait}s. No rollback was done. Check the production and ${STAGING_SLOT:-staging} slots of ${WEBAPP_NAME} manually."
+      exit 1
+      ;;
+  esac
+}
+
 cmd_promote() {
   require_var WEBAPP_NAME
   require_var RESOURCE_GROUP
+  rm -f -- "$(swap_state_file)"
   local staging_slot="${STAGING_SLOT:-staging}"
   local target_slot="${TARGET_SLOT:-production}"
   local max_wait="${PROMOTION_MAX_WAIT_SECONDS:-900}"
@@ -721,6 +920,8 @@ PY
     swap_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     swap_lookback_at="$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
     client_request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    # Record the request before the call so a cancel can be reconciled.
+    write_swap_state "$client_request_id" "$swap_started_at" ""
     request_timeout="$swap_request_timeout"
     remaining="$(remaining_seconds)"
     if [[ "$remaining" -le 0 ]]; then
@@ -756,6 +957,10 @@ PY
     if [[ "$poll_url" == /* ]]; then
       poll_url="https://management.azure.com${poll_url}"
     fi
+    # An HTTP 4xx answer means Azure refused the request, so no swap started.
+    local rejected=false
+    [[ "$http_status" =~ ^4[0-9][0-9]$ ]] && rejected=true
+    write_swap_state "$client_request_id" "$swap_started_at" "$poll_url" "$rejected"
   }
 
   deadline_monotonic=$(( $(monotonic_seconds) + max_wait ))
@@ -1013,7 +1218,7 @@ cmd_lock_release() {
 }
 
 usage() {
-  echo "Usage: $0 {autoswap-check|warmup-settings-check|health-header-load|slot-start|slot-stop|staging-health|promote|production-health|smoke-test|rollback-swap|lock-acquire|lock-release|deploy-busy}" >&2
+  echo "Usage: $0 {autoswap-check|warmup-settings-check|health-header-load|slot-start|slot-stop|staging-health|promote|production-health|smoke-test|rollback-swap|reconcile-swap|lock-acquire|lock-release|deploy-busy}" >&2
   exit 1
 }
 
@@ -1030,6 +1235,7 @@ main() {
     production-health) cmd_production_health ;;
     smoke-test) cmd_smoke_test ;;
     rollback-swap) cmd_rollback_swap ;;
+    reconcile-swap) cmd_reconcile_swap ;;
     lock-acquire) cmd_lock_acquire ;;
     lock-release) cmd_lock_release ;;
     deploy-busy) cmd_deploy_busy ;;
