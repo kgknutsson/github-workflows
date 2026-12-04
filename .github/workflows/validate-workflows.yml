@@ -27,6 +27,7 @@ jobs:
             .github/workflows/terraform-java-app-service.yml \
             .github/workflows/azure-webapp-zip-deploy.yml \
             .github/workflows/azure-app-service-slot-swap-recovery-preflight.yml \
+            .github/workflows/azure-app-service-swap-recovery.yml \
             .github/workflows/terraform-ci.yml \
             .github/workflows/terraform-plan.yml \
             .github/workflows/terraform-apply.yml \
@@ -64,3 +65,5 @@ jobs:
         run: |
           bash -n .github/scripts/test-azure-app-service-health-header.sh
           bash .github/scripts/test-azure-app-service-health-header.sh
+          bash -n .github/scripts/test-azure-app-service-swap-record.sh
+          bash .github/scripts/test-azure-app-service-swap-record.sh
