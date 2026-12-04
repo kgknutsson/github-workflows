@@ -633,6 +633,91 @@ if found:
   printf 'unknown'
 }
 
+# Durable swap record: a web app tag, written before the ARM swap request.
+# The runner can die after the request. The tag stays in Azure, so the scheduled recovery
+# can find it later. A tag does not restart the app. An app setting would restart it.
+swap_record_tag() {
+  printf 'github-actions-swap-record'
+}
+
+swap_record_read_value() {
+  jq -r --arg key "$(swap_record_tag)" '.tags[$key] // empty' "$SLOT_LOCK_BODY"
+}
+
+# Writes the record and reads it back. The caller must not start a swap when this fails.
+swap_record_write() {
+  local request_id="$1" started_at="$2" value payload http stored
+  value="${request_id}|${started_at}"
+  slot_lock_read
+  payload="$(jq -cn --arg key "$(swap_record_tag)" --arg value "$value" \
+    --slurpfile body "$SLOT_LOCK_BODY" \
+    '{tags: ((($body[0].tags) // {}) + {($key): $value})}')"
+  rm -f "$SLOT_LOCK_BODY"
+  http="$(slot_lock_patch "$payload")"
+  if [[ "$http" != 2* ]]; then
+    echo "::error::Could not write the durable swap record (HTTP ${http}). No swap was started."
+    exit 1
+  fi
+  slot_lock_read
+  stored="$(swap_record_read_value)"
+  rm -f "$SLOT_LOCK_BODY"
+  if [[ "$stored" != "$value" ]]; then
+    echo "::error::The durable swap record did not persist. No swap was started."
+    exit 1
+  fi
+}
+
+# Removes the record. A leftover record is safe: the next recovery run reconciles it and
+# finds nothing to do.
+swap_record_clear() {
+  local payload http
+  slot_lock_read
+  if [[ -z "$(swap_record_read_value)" ]]; then
+    rm -f "$SLOT_LOCK_BODY"
+    return 0
+  fi
+  payload="$(jq -cn --arg key "$(swap_record_tag)" --slurpfile body "$SLOT_LOCK_BODY" \
+    '{tags: ((($body[0].tags) // {}) | del(.[$key]))}')"
+  rm -f "$SLOT_LOCK_BODY"
+  http="$(slot_lock_patch "$payload")"
+  if [[ "$http" != 2* ]]; then
+    echo "::warning::Could not clear the durable swap record (HTTP ${http}). The next recovery run reconciles it again."
+    return 1
+  fi
+  return 0
+}
+
+cmd_swap_record_clear() {
+  require_var WEBAPP_NAME
+  require_var RESOURCE_GROUP
+  swap_record_clear || true
+}
+
+# Scheduled recovery. Reads the durable record, then runs the same reconcile as the promote job.
+# With no record, it does nothing. The record stays until the outcome is confirmed.
+cmd_recover_recorded_swap() {
+  require_var WEBAPP_NAME
+  require_var RESOURCE_GROUP
+  local value request_id started_at
+  slot_lock_read
+  value="$(swap_record_read_value)"
+  rm -f "$SLOT_LOCK_BODY"
+  if [[ -z "$value" ]]; then
+    echo "No durable swap record for ${WEBAPP_NAME}. Nothing to recover."
+    return 0
+  fi
+  request_id="${value%%|*}"
+  started_at="${value#*|}"
+  if [[ -z "$request_id" || -z "$started_at" || "$started_at" == "$value" ]]; then
+    echo "::error::The durable swap record for ${WEBAPP_NAME} is malformed. Check the app manually."
+    exit 1
+  fi
+  printf 'client_request_id=%s\nswap_started_at=%s\npoll_url=\nrejected=false\n' \
+    "$request_id" "$started_at" >"$(swap_state_file)"
+  echo "Recovering the recorded slot swap ${request_id} (started ${started_at}) for ${WEBAPP_NAME}."
+  cmd_reconcile_swap
+}
+
 # Run after a cancel or an unconfirmed result. It reads the real swap outcome from Azure.
 # If the swap completed and production is unhealthy, it swaps back. It never guesses.
 cmd_reconcile_swap() {
@@ -654,6 +739,7 @@ cmd_reconcile_swap() {
   fi
   if [[ "$(read_swap_state rejected)" == "true" ]]; then
     echo "Azure refused the slot swap request. No swap started. Nothing to reconcile."
+    swap_record_clear || true
     return 0
   fi
   local max_wait="${RECONCILE_MAX_WAIT_SECONDS:-150}"
@@ -675,16 +761,21 @@ cmd_reconcile_swap() {
   case "$outcome" in
     failed)
       echo "Azure reports that the slot swap did not complete. Production was not changed. No rollback is needed."
+      swap_record_clear || true
       return 0
       ;;
     succeeded)
       echo "Azure confirms that the slot swap completed. Checking production health..."
       if (PRODUCTION_HEALTH_MAX_WAIT_SECONDS="$health_wait"; cmd_production_health); then
         echo "Production is healthy after the swap. No rollback is needed."
+        swap_record_clear || true
         return 0
       fi
       echo "::warning::Production is unhealthy after the swap. Rolling back."
       cmd_rollback_swap
+      # The record is cleared after the rollback command succeeds, so a completed rollback does not
+      # repeat on every scheduled run. A failed rollback command exits before this line and keeps the record.
+      swap_record_clear || true
       if (PRODUCTION_HEALTH_MAX_WAIT_SECONDS="$health_wait"; cmd_production_health); then
         echo "Production is healthy after the rollback."
       else
@@ -922,6 +1013,8 @@ PY
     client_request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
     # Record the request before the call so a cancel can be reconciled.
     write_swap_state "$client_request_id" "$swap_started_at" ""
+    # The durable record must exist before the ARM request. If it cannot be written, no swap starts.
+    swap_record_write "$client_request_id" "$swap_started_at"
     request_timeout="$swap_request_timeout"
     remaining="$(remaining_seconds)"
     if [[ "$remaining" -le 0 ]]; then
@@ -1218,7 +1311,7 @@ cmd_lock_release() {
 }
 
 usage() {
-  echo "Usage: $0 {autoswap-check|warmup-settings-check|health-header-load|slot-start|slot-stop|staging-health|promote|production-health|smoke-test|rollback-swap|reconcile-swap|lock-acquire|lock-release|deploy-busy}" >&2
+  echo "Usage: $0 {autoswap-check|warmup-settings-check|health-header-load|slot-start|slot-stop|staging-health|promote|production-health|smoke-test|rollback-swap|reconcile-swap|swap-record-clear|recover-recorded-swap|lock-acquire|lock-release|deploy-busy}" >&2
   exit 1
 }
 
@@ -1236,6 +1329,8 @@ main() {
     smoke-test) cmd_smoke_test ;;
     rollback-swap) cmd_rollback_swap ;;
     reconcile-swap) cmd_reconcile_swap ;;
+    swap-record-clear) cmd_swap_record_clear ;;
+    recover-recorded-swap) cmd_recover_recorded_swap ;;
     lock-acquire) cmd_lock_acquire ;;
     lock-release) cmd_lock_release ;;
     deploy-busy) cmd_deploy_busy ;;
@@ -1243,4 +1338,7 @@ main() {
   esac
 }
 
-main "$@"
+# Sourcing the script (the swap record tests do) loads the functions without running a command.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

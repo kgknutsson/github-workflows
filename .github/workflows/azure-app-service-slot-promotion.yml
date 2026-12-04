@@ -452,6 +452,16 @@ jobs:
           POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
         run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh reconcile-swap
 
+      # The durable swap record stays in Azure until the outcome is final: a healthy production
+      # after the swap, or a completed rollback. Otherwise the scheduled recovery reconciles it.
+      - name: Clear durable swap record
+        if: always() && (steps.production_health.outcome == 'success' || steps.rollback.outcome == 'success')
+        shell: bash
+        env:
+          WEBAPP_NAME: ${{ inputs.webapp-name || secrets.AZURE_WEBAPP_NAME }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+        run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh swap-record-clear
+
       - name: Stop staging slot after a healthy production promotion
         if: inputs.manage_deploy_slot_lifecycle && steps.arm_promote.outcome == 'success' && steps.production_health.outcome == 'success'
         shell: bash

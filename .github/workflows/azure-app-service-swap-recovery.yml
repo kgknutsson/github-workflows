@@ -1,0 +1,207 @@
+name: Azure App Service slot swap recovery
+
+# Reads the durable swap record that the promotion workflow writes before each ARM swap.
+# With no record, the run does nothing. With a record, it reconciles the swap with Azure:
+# it rolls back only when the swap completed and production is unhealthy, and it fails closed
+# when the outcome is not confirmed. The record is cleared once the outcome is final.
+# A successful rollback command clears the record. A failed rollback command keeps it for the next run.
+#
+# The schedule must live in the caller. Schedule the caller hourly, per environment.
+# The job takes the same slot mutation lock as a deployment, so the two never overlap.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment for OIDC secrets and approvals.
+        type: string
+        required: true
+      webapp-name:
+        description: Azure Web App name. Falls back to the AZURE_WEBAPP_NAME secret.
+        type: string
+        required: false
+        default: ''
+      resource-group:
+        description: Resource group containing the web app.
+        type: string
+        required: true
+      staging-slot:
+        description: Slot that received the swap. Used for rollback naming in logs.
+        type: string
+        required: false
+        default: staging
+      target-slot:
+        description: Production slot name. Must be production for this workflow.
+        type: string
+        required: false
+        default: production
+      production-health-check-url:
+        description: Full production URL to probe. Empty builds the URL from the web app host and the path.
+        type: string
+        required: false
+        default: ''
+      health-check-path:
+        description: Production health path used when production-health-check-url is empty and no path is set.
+        type: string
+        required: false
+        default: ''
+      production-health-check-path:
+        description: Production health path. Overrides health-check-path.
+        type: string
+        required: false
+        default: ''
+      expected-http-status:
+        type: string
+        required: false
+        default: '200'
+      health-check-header-name:
+        description: Optional HTTP header name for the production health check. Must match the promotion workflow.
+        type: string
+        required: false
+        default: ''
+      health-check-header-key-vault-secret:
+        description: Key Vault secret that holds the health check header value.
+        type: string
+        required: false
+        default: ''
+      health-check-header-key-vault-name:
+        description: Key Vault name for the health check header value. Falls back to AZURE_KEY_VAULT_NAME.
+        type: string
+        required: false
+        default: ''
+      production-health-max-wait-seconds:
+        description: Health window for the production check. The same value as the promotion workflow.
+        type: number
+        required: false
+        default: 600
+      poll-interval-seconds:
+        type: number
+        required: false
+        default: 15
+      scripts-ref:
+        description: Git ref of this repository. Loads the promotion script.
+        type: string
+        required: false
+        default: dev
+      runner:
+        description: Runner label. Use a runner that can reach private health endpoints.
+        type: string
+        required: false
+        default: ubuntu-latest
+    secrets:
+      CLIENT_ID:
+        required: false
+      TENANT_ID:
+        required: false
+      SUBSCRIPTION_ID:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_SUBSCRIPTION_ID:
+        required: false
+      AZURE_WEBAPP_NAME:
+        required: false
+      AZURE_KEY_VAULT_NAME:
+        required: false
+      HEALTH_CHECK_HEADER_VALUE:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    name: Recover ${{ inputs.webapp-name || inputs.environment }}
+    runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      WEBAPP_NAME: ${{ inputs.webapp-name || secrets.AZURE_WEBAPP_NAME }}
+      RESOURCE_GROUP: ${{ inputs.resource-group }}
+      STAGING_SLOT: ${{ inputs.staging-slot }}
+      TARGET_SLOT: ${{ inputs.target-slot }}
+    steps:
+      - name: Preflight configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$TARGET_SLOT" != "production" ]; then
+            echo "::error::target-slot must be production for this workflow."
+            exit 1
+          fi
+          if [ -z "$WEBAPP_NAME" ] || [ -z "$RESOURCE_GROUP" ]; then
+            echo "::error::webapp-name (or AZURE_WEBAPP_NAME) and resource-group are required."
+            exit 1
+          fi
+          if ! [[ "${{ inputs.poll-interval-seconds }}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::poll-interval-seconds must be a positive integer."
+            exit 1
+          fi
+
+      - name: Checkout promotion scripts
+        uses: actions/checkout@v4
+        with:
+          repository: kgknutsson/github-workflows
+          ref: ${{ inputs.scripts-ref }}
+          path: reusable-workflows
+          sparse-checkout: |
+            .github/scripts/azure-app-service-slot-promotion.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Login to Azure
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.TENANT_ID || secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Load health check header value
+        if: inputs.health-check-header-name != ''
+        shell: bash
+        env:
+          HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
+          HEALTH_CHECK_HEADER_VALUE: ${{ secrets.HEALTH_CHECK_HEADER_VALUE }}
+          HEALTH_CHECK_HEADER_KEY_VAULT_SECRET: ${{ inputs.health-check-header-key-vault-secret }}
+          HEALTH_CHECK_HEADER_KEY_VAULT_NAME: ${{ inputs.health-check-header-key-vault-name || secrets.AZURE_KEY_VAULT_NAME }}
+        run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh health-header-load
+
+      - name: Create slot lock identity
+        id: lock_id
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "owner=${owner}" >> "$GITHUB_OUTPUT"
+
+      - name: Acquire slot mutation lock
+        id: slot_lock
+        shell: bash
+        env:
+          LOCK_OWNER: ${{ steps.lock_id.outputs.owner }}
+          LOCK_WAIT_SECONDS: "180"
+        run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh lock-acquire
+
+      - name: Reconcile the recorded slot swap
+        id: recover
+        shell: bash
+        env:
+          HEALTH_CHECK_PATH: ${{ inputs.health-check-path }}
+          PRODUCTION_HEALTH_CHECK_URL: ${{ inputs.production-health-check-url }}
+          PRODUCTION_HEALTH_CHECK_PATH: ${{ inputs.production-health-check-path }}
+          EXPECTED_HTTP_STATUS: ${{ inputs.expected-http-status }}
+          HEALTH_CHECK_HEADER_NAME: ${{ inputs.health-check-header-name }}
+          PRODUCTION_HEALTH_MAX_WAIT_SECONDS: ${{ inputs.production-health-max-wait-seconds }}
+          POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
+        run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh recover-recorded-swap
+
+      - name: Release slot mutation lock
+        if: always() && steps.slot_lock.outcome == 'success'
+        shell: bash
+        env:
+          LOCK_OWNER: ${{ steps.lock_id.outputs.owner }}
+        run: bash reusable-workflows/.github/scripts/azure-app-service-slot-promotion.sh lock-release
