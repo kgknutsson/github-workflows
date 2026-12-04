@@ -38,11 +38,16 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ "$method" == "PATCH" ]]; then
   printf '%s\n' "$data" >>"${PATCH_LOG:?}"
-  if [[ "${PATCH_STATUS:-200}" == "200" ]]; then
+  patch_count="$(wc -l <"${PATCH_LOG}")"
+  status="${PATCH_STATUS:-200}"
+  if [[ -n "${PATCH_FAIL_ON_CALL:-}" && "$patch_count" -eq "$PATCH_FAIL_ON_CALL" ]]; then
+    status=500
+  fi
+  if [[ "$status" == "200" ]]; then
     jq -c --argjson p "$data" '.tags = $p.tags' "${SITE_FILE:?}" >"${SITE_FILE}.tmp"
     mv "${SITE_FILE}.tmp" "${SITE_FILE}"
   fi
-  printf '%s' "${PATCH_STATUS:-200}"
+  printf '%s' "$status"
   exit 0
 fi
 if [[ "$url" == *"management.azure.com/subscriptions/"* && "$url" != *operations* && "$url" != *slotsswap* ]]; then
@@ -102,7 +107,7 @@ reset_site() {
     "$LOCK_VALUE" "$record_json" >"$SITE_FILE"
   : >"$PATCH_LOG"
   : >"$AZ_LOG"
-  unset ACTIVITY_JSON HEALTH_STATUS PATCH_STATUS
+  unset ACTIVITY_JSON HEALTH_STATUS PATCH_STATUS PATCH_FAIL_ON_CALL
 }
 
 record_value() {
@@ -215,5 +220,57 @@ reset_site "garbage"
 run_cmd recover-recorded-swap
 [[ "$RC" -ne 0 ]] || fail "Recovery accepted a malformed record."
 [[ "$(swaps)" -eq 0 ]] || fail "Recovery swapped for a malformed record."
+
+# 12. A new promotion refuses to overwrite an existing unresolved record.
+reset_site "$RECORD_VALUE"
+if (
+  source "$promotion_script"
+  swap_record_write req-2 2026-01-02T00:00:00Z
+) >/dev/null 2>&1; then
+  fail "swap_record_write overwrote an existing active record."
+fi
+[[ "$(record_value)" == "$RECORD_VALUE" ]] || fail "swap_record_write changed the existing record: $(record_value)"
+
+# 13. Rollback cleanup failure keeps a rolled-back marker and never triggers a second rollback.
+reset_site "$RECORD_VALUE"
+export ACTIVITY_JSON="$(activity_for req-1 Succeeded)" HEALTH_STATUS=503 PATCH_FAIL_ON_CALL=2
+run_cmd recover-recorded-swap
+[[ "$RC" -ne 0 ]] || fail "Recovery passed although production stayed unhealthy."
+[[ "$(swaps)" -eq 1 ]] || fail "Recovery did not roll back once when cleanup failed (swaps: $(swaps))."
+[[ "$(record_value)" == "rolled-back|${RECORD_VALUE}" ]] || fail "Expected rolled-back marker after failed cleanup, got: $(record_value)"
+
+unset PATCH_FAIL_ON_CALL
+run_cmd recover-recorded-swap
+[[ "$RC" -ne 0 ]] || fail "Recovery passed with a leftover rolled-back marker."
+[[ "$(swaps)" -eq 1 ]] || fail "Recovery issued a second rollback after cleanup failed (swaps: $(swaps))."
+[[ "$(record_value)" == "rolled-back|${RECORD_VALUE}" ]] || fail "Recovery changed the rolled-back marker."
+
+# A new promotion also refuses to overwrite a leftover rolled-back marker.
+if (
+  source "$promotion_script"
+  swap_record_write req-2 2026-01-02T00:00:00Z
+) >/dev/null 2>&1; then
+  fail "swap_record_write overwrote a rolled-back marker."
+fi
+[[ "$(record_value)" == "rolled-back|${RECORD_VALUE}" ]] || fail "swap_record_write changed the rolled-back marker."
+
+# Operator cleanup clears the rolled-back marker.
+run_cmd swap-record-clear
+[[ "$RC" -eq 0 ]] || fail "swap-record-clear failed on a rolled-back marker: $OUT"
+[[ -z "$(record_value)" ]] || fail "swap-record-clear kept the rolled-back marker."
+
+# 14. If marking rolled-back fails before rollback, no rollback starts and the record stays intact.
+reset_site "$RECORD_VALUE"
+export ACTIVITY_JSON="$(activity_for req-1 Succeeded)" HEALTH_STATUS=503 PATCH_STATUS=500
+run_cmd recover-recorded-swap
+[[ "$RC" -ne 0 ]] || fail "Recovery passed when marking rolled-back failed."
+[[ "$(swaps)" -eq 0 ]] || fail "Recovery swapped although marking rolled-back failed (swaps: $(swaps))."
+[[ "$(record_value)" == "$RECORD_VALUE" ]] || fail "Original record was not preserved after mark failure."
+
+# 15. A malformed record with extra pipes fails closed.
+reset_site "req-1|2026-01-01T00:00:00Z|extra"
+run_cmd recover-recorded-swap
+[[ "$RC" -ne 0 ]] || fail "Recovery accepted a multi-pipe malformed record."
+[[ "$(swaps)" -eq 0 ]] || fail "Recovery swapped for a multi-pipe malformed record."
 
 echo "Durable swap record behavior is correct."

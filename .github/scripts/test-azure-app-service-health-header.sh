@@ -140,18 +140,29 @@ cat >"${rc_dir}/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 out=""
+hdr=""
+method="GET"
 url=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    -w | -H | --max-time | --connect-timeout) shift 2 ;;
-    -sS | -L) shift ;;
+    -D) hdr="$2"; shift 2 ;;
+    -X) method="$2"; shift 2 ;;
+    -d | -w | -H | -m | --max-time | --connect-timeout) shift 2 ;;
+    -sS | -L | -s | --silent | --show-error | --fail) shift ;;
     *) url="$1"; shift ;;
   esac
 done
+if [[ "$method" == "PATCH" ]]; then
+  printf '200'
+  exit 0
+fi
 if [[ "$url" == *operations* ]]; then
   [[ -z "$out" ]] || printf '%s' "${POLL_BODY:-}" >"$out"
   printf '200'
+elif [[ "$url" == *"management.azure.com/subscriptions/"* ]]; then
+  [[ -z "$hdr" ]] || printf 'ETag: "etag-1"\r\n' >"$hdr"
+  [[ -z "$out" ]] || printf '{"id":"/subscriptions/sub-1/resourceGroups/test-rg/providers/Microsoft.Web/sites/test-app","tags":{}}' >"$out"
 else
   printf '%s' "${HEALTH_STATUS:-200}"
 fi
@@ -161,6 +172,7 @@ cat >"${rc_dir}/az" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$*" >>"${AZ_LOG:?}"
 case "${1:-} ${2:-}" in
+  "webapp show") printf '/subscriptions/sub-1/resourceGroups/test-rg/providers/Microsoft.Web/sites/test-app\n' ;;
   "account get-access-token") printf 'arm-token\n' ;;
   "monitor activity-log") printf '%s' "${ACTIVITY_JSON:-[]}" ;;
   "webapp deployment") exit 0 ;;

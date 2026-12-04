@@ -3,8 +3,9 @@ name: Azure App Service slot swap recovery
 # Reads the durable swap record that the promotion workflow writes before each ARM swap.
 # With no record, the run does nothing. With a record, it reconciles the swap with Azure:
 # it rolls back only when the swap completed and production is unhealthy, and it fails closed
-# when the outcome is not confirmed. The record is cleared once the outcome is final.
-# A successful rollback command clears the record. A failed rollback command keeps it for the next run.
+# when the outcome is not confirmed. Before rolling back, the record is marked rolled-back so
+# a cleanup failure or runner loss cannot trigger a second rollback. The record is cleared
+# once the outcome is final.
 #
 # The schedule must live in the caller. Schedule the caller hourly, per environment.
 # The job takes the same slot mutation lock as a deployment, so the two never overlap.
@@ -130,12 +131,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "$STAGING_SLOT" ] || [ "$STAGING_SLOT" = "production" ]; then
+            echo "::error::staging-slot must be a non-production slot name."
+            exit 1
+          fi
           if [ "$TARGET_SLOT" != "production" ]; then
             echo "::error::target-slot must be production for this workflow."
             exit 1
           fi
           if [ -z "$WEBAPP_NAME" ] || [ -z "$RESOURCE_GROUP" ]; then
             echo "::error::webapp-name (or AZURE_WEBAPP_NAME) and resource-group are required."
+            exit 1
+          fi
+          if ! [[ "${{ inputs.production-health-max-wait-seconds }}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::production-health-max-wait-seconds must be a positive integer."
             exit 1
           fi
           if ! [[ "${{ inputs.poll-interval-seconds }}" =~ ^[1-9][0-9]*$ ]]; then

@@ -493,6 +493,7 @@ cmd_rollback_swap() {
   require_var RESOURCE_GROUP
   local staging_slot="${STAGING_SLOT:-staging}"
   local target_slot="${TARGET_SLOT:-production}"
+  swap_record_mark_rolled_back
   echo "Rolling back — swapping ${staging_slot} (previous production) back to ${target_slot}..."
   az webapp deployment slot swap \
     --name "$WEBAPP_NAME" \
@@ -644,11 +645,18 @@ swap_record_read_value() {
   jq -r --arg key "$(swap_record_tag)" '.tags[$key] // empty' "$SLOT_LOCK_BODY"
 }
 
-# Writes the record and reads it back. The caller must not start a swap when this fails.
+# Writes the record and reads it back. Refuses to overwrite an existing record.
+# The caller must not start a swap when this fails.
 swap_record_write() {
-  local request_id="$1" started_at="$2" value payload http stored
+  local request_id="$1" started_at="$2" value existing payload http stored
   value="${request_id}|${started_at}"
-  slot_lock_read
+  slot_lock_read || exit 1
+  existing="$(swap_record_read_value)"
+  if [[ -n "$existing" ]]; then
+    rm -f "$SLOT_LOCK_BODY"
+    echo "::error::An unresolved durable swap record already exists for ${WEBAPP_NAME} (${existing}). Reconcile or clear it before starting a new promotion."
+    exit 1
+  fi
   payload="$(jq -cn --arg key "$(swap_record_tag)" --arg value "$value" \
     --slurpfile body "$SLOT_LOCK_BODY" \
     '{tags: ((($body[0].tags) // {}) + {($key): $value})}')"
@@ -658,7 +666,7 @@ swap_record_write() {
     echo "::error::Could not write the durable swap record (HTTP ${http}). No swap was started."
     exit 1
   fi
-  slot_lock_read
+  slot_lock_read || exit 1
   stored="$(swap_record_read_value)"
   rm -f "$SLOT_LOCK_BODY"
   if [[ "$stored" != "$value" ]]; then
@@ -667,11 +675,49 @@ swap_record_write() {
   fi
 }
 
-# Removes the record. A leftover record is safe: the next recovery run reconciles it and
-# finds nothing to do.
+# Marks an active durable swap record as rolled-back before the rollback swap runs.
+# Refuses if a rollback was already recorded. Fails closed if the marker cannot be persisted,
+# so a later cleanup failure or runner loss cannot trigger a second rollback.
+swap_record_mark_rolled_back() {
+  local existing target payload http stored
+  slot_lock_read || exit 1
+  existing="$(swap_record_read_value)"
+  if [[ -z "$existing" ]]; then
+    rm -f "$SLOT_LOCK_BODY"
+    return 0
+  fi
+  if [[ "$existing" == rolled-back\|* ]]; then
+    rm -f "$SLOT_LOCK_BODY"
+    echo "::error::A rollback was already recorded for ${WEBAPP_NAME} (${existing}). Refusing to roll back a second time. Check ${WEBAPP_NAME} manually and clear the durable swap record once verified."
+    exit 1
+  fi
+  target="rolled-back|${existing}"
+  payload="$(jq -cn --arg key "$(swap_record_tag)" --arg value "$target" \
+    --slurpfile body "$SLOT_LOCK_BODY" \
+    '{tags: ((($body[0].tags) // {}) + {($key): $value})}')"
+  rm -f "$SLOT_LOCK_BODY"
+  http="$(slot_lock_patch "$payload")"
+  if [[ "$http" != 2* ]]; then
+    echo "::error::Could not mark the durable swap record as rolled back (HTTP ${http}). No rollback was started."
+    exit 1
+  fi
+  slot_lock_read || exit 1
+  stored="$(swap_record_read_value)"
+  rm -f "$SLOT_LOCK_BODY"
+  if [[ "$stored" != "$target" ]]; then
+    echo "::error::The rolled-back marker did not persist on the durable swap record. No rollback was started."
+    exit 1
+  fi
+}
+
+# Removes the record. A leftover record is safe: active records reconcile again, and
+# rolled-back records block a second rollback until cleared.
 swap_record_clear() {
   local payload http
-  slot_lock_read
+  if ! slot_lock_read; then
+    echo "::warning::Could not read web app tags to clear the durable swap record."
+    return 1
+  fi
   if [[ -z "$(swap_record_read_value)" ]]; then
     rm -f "$SLOT_LOCK_BODY"
     return 0
@@ -681,7 +727,7 @@ swap_record_clear() {
   rm -f "$SLOT_LOCK_BODY"
   http="$(slot_lock_patch "$payload")"
   if [[ "$http" != 2* ]]; then
-    echo "::warning::Could not clear the durable swap record (HTTP ${http}). The next recovery run reconciles it again."
+    echo "::warning::Could not clear the durable swap record (HTTP ${http})."
     return 1
   fi
   return 0
@@ -699,16 +745,20 @@ cmd_recover_recorded_swap() {
   require_var WEBAPP_NAME
   require_var RESOURCE_GROUP
   local value request_id started_at
-  slot_lock_read
+  slot_lock_read || exit 1
   value="$(swap_record_read_value)"
   rm -f "$SLOT_LOCK_BODY"
   if [[ -z "$value" ]]; then
     echo "No durable swap record for ${WEBAPP_NAME}. Nothing to recover."
     return 0
   fi
+  if [[ "$value" == rolled-back\|* ]]; then
+    echo "::error::A rollback was already recorded for ${WEBAPP_NAME} (${value}), so scheduled recovery will not roll back again. Check ${WEBAPP_NAME} manually and clear the durable swap record once verified."
+    exit 1
+  fi
   request_id="${value%%|*}"
   started_at="${value#*|}"
-  if [[ -z "$request_id" || -z "$started_at" || "$started_at" == "$value" ]]; then
+  if [[ -z "$request_id" || -z "$started_at" || "$started_at" == "$value" || "$started_at" == *"|"* ]]; then
     echo "::error::The durable swap record for ${WEBAPP_NAME} is malformed. Check the app manually."
     exit 1
   fi
@@ -773,8 +823,8 @@ cmd_reconcile_swap() {
       fi
       echo "::warning::Production is unhealthy after the swap. Rolling back."
       cmd_rollback_swap
-      # The record is cleared after the rollback command succeeds, so a completed rollback does not
-      # repeat on every scheduled run. A failed rollback command exits before this line and keeps the record.
+      # cmd_rollback_swap marked the durable record as rolled-back before swapping, so even if
+      # clearing the tag fails here, a later recovery run refuses to roll back a second time.
       swap_record_clear || true
       if (PRODUCTION_HEALTH_MAX_WAIT_SECONDS="$health_wait"; cmd_production_health); then
         echo "Production is healthy after the rollback."
@@ -1011,16 +1061,22 @@ PY
     swap_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     swap_lookback_at="$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)"
     client_request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-    # Record the request before the call so a cancel can be reconciled.
-    write_swap_state "$client_request_id" "$swap_started_at" ""
-    # The durable record must exist before the ARM request. If it cannot be written, no swap starts.
-    swap_record_write "$client_request_id" "$swap_started_at"
-    request_timeout="$swap_request_timeout"
     remaining="$(remaining_seconds)"
     if [[ "$remaining" -le 0 ]]; then
       curl_status=124
       return 0
     fi
+    # The durable record must exist before the ARM request. If one already exists or the write fails, no swap starts.
+    swap_record_write "$client_request_id" "$swap_started_at"
+    remaining="$(remaining_seconds)"
+    if [[ "$remaining" -le 0 ]]; then
+      swap_record_clear || true
+      curl_status=124
+      return 0
+    fi
+    # Record the request on the runner before the call so a cancel can be reconciled.
+    write_swap_state "$client_request_id" "$swap_started_at" ""
+    request_timeout="$swap_request_timeout"
     [[ "$request_timeout" -le "$remaining" ]] || request_timeout="$remaining"
 
     : >"$work_dir/response-headers"
@@ -1149,11 +1205,11 @@ slot_lock_read() {
   local site_id token url header_file body_file etag
   require_var WEBAPP_NAME
   require_var RESOURCE_GROUP
-  site_id="$(az webapp show --name "$WEBAPP_NAME" --resource-group "$RESOURCE_GROUP" --query id --output tsv)"
-  token="$(az account get-access-token --resource https://management.azure.com/ --query accessToken --output tsv)"
+  site_id="$(az webapp show --name "$WEBAPP_NAME" --resource-group "$RESOURCE_GROUP" --query id --output tsv)" || return 1
+  token="$(az account get-access-token --resource https://management.azure.com/ --query accessToken --output tsv)" || return 1
   if [[ -z "$site_id" || -z "$token" ]]; then
     echo "::error::Could not read the web app for the slot lock."
-    exit 1
+    return 1
   fi
   url="https://management.azure.com${site_id}?api-version=2024-11-01"
   header_file="$(mktemp)"
@@ -1166,14 +1222,14 @@ slot_lock_read() {
     "$url"; then
     rm -f "$header_file" "$body_file"
     echo "::error::Could not read web app tags for the slot lock."
-    exit 1
+    return 1
   fi
   etag="$(sed -n 's/\r$//; s/^[Ee][Tt][Aa][Gg]:[[:space:]]*//p' "$header_file" | head -n 1)"
   rm -f "$header_file"
   if [[ -z "$etag" ]]; then
     rm -f "$body_file"
     echo "::error::The web app response did not include an ETag."
-    exit 1
+    return 1
   fi
   SLOT_LOCK_URL="$url"
   SLOT_LOCK_TOKEN="$token"
