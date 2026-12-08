@@ -493,6 +493,10 @@ cmd_rollback_swap() {
   require_var RESOURCE_GROUP
   local staging_slot="${STAGING_SLOT:-staging}"
   local target_slot="${TARGET_SLOT:-production}"
+  if [[ -z "$staging_slot" || "${staging_slot,,}" == "production" ]]; then
+    echo "::error::STAGING_SLOT must be a non-production slot name."
+    exit 1
+  fi
   swap_record_mark_rolled_back
   echo "Rolling back — swapping ${staging_slot} (previous production) back to ${target_slot}..."
   az webapp deployment slot swap \
@@ -645,10 +649,27 @@ swap_record_read_value() {
   jq -r --arg key "$(swap_record_tag)" '.tags[$key] // empty' "$SLOT_LOCK_BODY"
 }
 
+is_valid_swap_request_id() {
+  [[ "${1:-}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+is_valid_utc_timestamp() {
+  local ts="${1:-}"
+  [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  python3 - "$ts" <<'PY' >/dev/null 2>&1
+import datetime, sys
+datetime.datetime.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%SZ")
+PY
+}
+
 # Writes the record and reads it back. Refuses to overwrite an existing record.
 # The caller must not start a swap when this fails.
 swap_record_write() {
   local request_id="$1" started_at="$2" value existing payload http stored
+  if ! is_valid_swap_request_id "$request_id" || ! is_valid_utc_timestamp "$started_at"; then
+    echo "::error::Invalid durable swap record values (request_id='${request_id}', started_at='${started_at}'). No swap was started."
+    exit 1
+  fi
   value="${request_id}|${started_at}"
   slot_lock_read || exit 1
   existing="$(swap_record_read_value)"
@@ -736,7 +757,7 @@ swap_record_clear() {
 cmd_swap_record_clear() {
   require_var WEBAPP_NAME
   require_var RESOURCE_GROUP
-  swap_record_clear || true
+  swap_record_clear
 }
 
 # Scheduled recovery. Reads the durable record, then runs the same reconcile as the promote job.
@@ -758,7 +779,9 @@ cmd_recover_recorded_swap() {
   fi
   request_id="${value%%|*}"
   started_at="${value#*|}"
-  if [[ -z "$request_id" || -z "$started_at" || "$started_at" == "$value" || "$started_at" == *"|"* ]]; then
+  if [[ -z "$request_id" || -z "$started_at" || "$started_at" == "$value" || "$started_at" == *"|"* ]] \
+    || ! is_valid_swap_request_id "$request_id" \
+    || ! is_valid_utc_timestamp "$started_at"; then
     echo "::error::The durable swap record for ${WEBAPP_NAME} is malformed. Check the app manually."
     exit 1
   fi
@@ -789,7 +812,7 @@ cmd_reconcile_swap() {
   fi
   if [[ "$(read_swap_state rejected)" == "true" ]]; then
     echo "Azure refused the slot swap request. No swap started. Nothing to reconcile."
-    swap_record_clear || true
+    swap_record_clear
     return 0
   fi
   local max_wait="${RECONCILE_MAX_WAIT_SECONDS:-150}"
@@ -811,14 +834,14 @@ cmd_reconcile_swap() {
   case "$outcome" in
     failed)
       echo "Azure reports that the slot swap did not complete. Production was not changed. No rollback is needed."
-      swap_record_clear || true
+      swap_record_clear
       return 0
       ;;
     succeeded)
       echo "Azure confirms that the slot swap completed. Checking production health..."
       if (PRODUCTION_HEALTH_MAX_WAIT_SECONDS="$health_wait"; cmd_production_health); then
         echo "Production is healthy after the swap. No rollback is needed."
-        swap_record_clear || true
+        swap_record_clear
         return 0
       fi
       echo "::warning::Production is unhealthy after the swap. Rolling back."

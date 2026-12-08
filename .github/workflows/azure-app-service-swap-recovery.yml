@@ -131,7 +131,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "$STAGING_SLOT" ] || [ "$STAGING_SLOT" = "production" ]; then
+          if [ -z "$STAGING_SLOT" ] || [ "${STAGING_SLOT,,}" = "production" ]; then
             echo "::error::staging-slot must be a non-production slot name."
             exit 1
           fi
