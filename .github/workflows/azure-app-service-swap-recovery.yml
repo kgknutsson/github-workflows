@@ -153,7 +153,7 @@ jobs:
           fi
 
       - name: Checkout promotion scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag: v7
         with:
           repository: kgknutsson/github-workflows
           ref: ${{ inputs.scripts-ref }}

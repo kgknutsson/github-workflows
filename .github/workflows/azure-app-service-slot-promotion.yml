@@ -278,7 +278,7 @@ jobs:
           echo "Preflight passed for ${WEBAPP_NAME} (${STAGING_SLOT} -> ${TARGET_SLOT})."
 
       - name: Checkout promotion scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag: v7
         with:
           repository: kgknutsson/github-workflows
           ref: ${{ inputs.scripts-ref }}
@@ -353,7 +353,7 @@ jobs:
 
       - name: Download deployment package artifact
         if: inputs.package-artifact-name != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # tag: v8
         with:
           name: ${{ inputs.package-artifact-name }}
           path: .promotion-package
