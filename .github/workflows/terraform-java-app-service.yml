@@ -287,10 +287,70 @@ jobs:
           PRODUCTION_HEALTH_ATTEMPTS: ${{ inputs.production_health_attempts }}
           HEALTH_REQUEST_TIMEOUT_SECONDS: "10"
           POLL_INTERVAL_SECONDS: "10"
-        run: bash shared-workflows/.github/scripts/azure-app-service-slot-promotion.sh production-health
+        run: |
+          bash shared-workflows/.github/scripts/azure-app-service-slot-promotion.sh production-health
           echo "PRODUCTION_HEALTH_PASSED=true" >> "$GITHUB_ENV"
+      - name: Roll back slot swap after failed production verification
+        id: rollback
+        if: failure() && steps.arm_promote.outcome == 'success' && steps.production_health.outcome == 'failure'
+        env:
+          WEBAPP_NAME: ${{ env.APPLICATION_CAF_NAME }}
+          RESOURCE_GROUP: ${{ env.RESOURCE_GROUP }}
+          STAGING_SLOT: ${{ inputs.slot-name }}
+          TARGET_SLOT: production
+        run: |
+          bash shared-workflows/.github/scripts/azure-app-service-slot-promotion.sh rollback-swap
+          echo "ROLLBACK_COMPLETED=true" >> "$GITHUB_ENV"
+      - name: Verify rollback health
+        if: failure() && env.ROLLBACK_COMPLETED == 'true'
+        env:
+          HEALTH_CHECK_PATH: ${{ inputs.health_check_path }}
+        run: |
+          set -eo pipefail
+          HEALTH_PATH="$HEALTH_CHECK_PATH"
+          HEALTH_PATH="/${HEALTH_PATH#/}"
+          URL="https://${APPLICATION_CAF_NAME}.azurewebsites.net${HEALTH_PATH}"
+
+          echo "Pinging production after rollback: $URL"
+          for i in $(seq 1 5); do
+            STATUS=$(curl --silent --output /dev/null --write-out "%{http_code}" --max-time 10 "$URL" || true)
+            if [ "$STATUS" = "200" ]; then
+              echo "Rollback health check passed (HTTP $STATUS) on attempt $i/5"
+              exit 0
+            fi
+
+            if [ "$i" -lt 5 ]; then
+              echo "Attempt $i/5: HTTP $STATUS - retrying in 10s..."
+              sleep 10
+            else
+              echo "Attempt $i/5: HTTP $STATUS"
+            fi
+          done
+
+          echo "::warning::Rollback health check did not pass - manual verification is required"
+      - name: Reconcile slot swap after cancel or unconfirmed result
+        id: reconcile
+        if: always() && steps.arm_promote.outcome != 'skipped' && steps.production_health.outcome != 'success' && steps.rollback.outcome == 'skipped'
+        timeout-minutes: 30
+        env:
+          WEBAPP_NAME: ${{ env.APPLICATION_CAF_NAME }}
+          RESOURCE_GROUP: ${{ env.RESOURCE_GROUP }}
+          STAGING_SLOT: ${{ inputs.slot-name }}
+          TARGET_SLOT: production
+          HEALTH_CHECK_PATH: ${{ inputs.health_check_path }}
+          PRODUCTION_HEALTH_ATTEMPTS: ${{ inputs.production_health_attempts }}
+          HEALTH_REQUEST_TIMEOUT_SECONDS: "10"
+          POLL_INTERVAL_SECONDS: "10"
+        run: bash shared-workflows/.github/scripts/azure-app-service-slot-promotion.sh reconcile-swap
+      - name: Clear durable swap record
+        id: clear_swap_record
+        if: always() && (steps.production_health.outcome == 'success' || steps.rollback.outcome == 'success')
+        env:
+          WEBAPP_NAME: ${{ env.APPLICATION_CAF_NAME }}
+          RESOURCE_GROUP: ${{ env.RESOURCE_GROUP }}
+        run: bash shared-workflows/.github/scripts/azure-app-service-slot-promotion.sh swap-record-clear
       - name: Stop deploy slot after successful promotion
-        if: env.APPLICATION_CAF_NAME != '' && inputs.manage_deploy_slot_lifecycle && env.PRODUCTION_HEALTH_PASSED == 'true'
+        if: env.APPLICATION_CAF_NAME != '' && inputs.manage_deploy_slot_lifecycle && env.PRODUCTION_HEALTH_PASSED == 'true' && steps.clear_swap_record.outcome == 'success'
         env:
           SLOT_NAME: ${{ inputs.slot-name }}
         run: |
@@ -329,43 +389,6 @@ jobs:
           done
           echo "::error::Deploy slot '$SLOT_NAME' did not reach Stopped state after the stop request"
           exit 1
-      - name: Roll back slot swap after failed production verification
-        if: failure() && steps.arm_promote.outcome == 'success' && steps.production_health.outcome == 'failure'
-        env:
-          WEBAPP_NAME: ${{ env.APPLICATION_CAF_NAME }}
-          RESOURCE_GROUP: ${{ env.RESOURCE_GROUP }}
-          STAGING_SLOT: ${{ inputs.slot-name }}
-          TARGET_SLOT: production
-        run: |
-          bash shared-workflows/.github/scripts/azure-app-service-slot-promotion.sh rollback-swap
-          echo "ROLLBACK_COMPLETED=true" >> "$GITHUB_ENV"
-      - name: Verify rollback health
-        if: failure() && env.ROLLBACK_COMPLETED == 'true'
-        env:
-          HEALTH_CHECK_PATH: ${{ inputs.health_check_path }}
-        run: |
-          set -eo pipefail
-          HEALTH_PATH="$HEALTH_CHECK_PATH"
-          HEALTH_PATH="/${HEALTH_PATH#/}"
-          URL="https://${APPLICATION_CAF_NAME}.azurewebsites.net${HEALTH_PATH}"
-
-          echo "Pinging production after rollback: $URL"
-          for i in $(seq 1 5); do
-            STATUS=$(curl --silent --output /dev/null --write-out "%{http_code}" --max-time 10 "$URL" || true)
-            if [ "$STATUS" = "200" ]; then
-              echo "Rollback health check passed (HTTP $STATUS) on attempt $i/5"
-              exit 0
-            fi
-
-            if [ "$i" -lt 5 ]; then
-              echo "Attempt $i/5: HTTP $STATUS - retrying in 10s..."
-              sleep 10
-            else
-              echo "Attempt $i/5: HTTP $STATUS"
-            fi
-          done
-
-          echo "::warning::Rollback health check did not pass - manual verification is required"
       - name: Deploy to Azure App Service
         if: env.APPLICATION_CAF_NAME != '' && inputs.slot-name2 != ''
         uses: azure/webapps-deploy@v3

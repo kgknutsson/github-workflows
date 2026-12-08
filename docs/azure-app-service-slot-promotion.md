@@ -144,7 +144,11 @@ jobs:
   - Swap completed and production unhealthy: swaps back, then fails the step.
   - Swap failed or Azure refused the request (HTTP 4xx): no change.
   - No confirmed result within 150 seconds: fails with an error and does not swap. Check the slots manually.
-  - The step needs the runner to stay alive. A runner loss or a force cancel skips it. Use the recovery preflight for that case.
+  - The step needs the runner to stay alive. A runner loss or a force cancel skips it. The durable swap record (below) covers that case.
+- **Durable swap record**: Before the ARM POST, the promote step writes the tag `github-actions-swap-record` on the production web app. The value is `<clientRequestId>|<startedAt>`. The tag does not restart the app, unlike an app setting. If a durable swap record already exists or the tag write fails, the job fails before the swap.
+  - Before a rollback swap runs, the record is marked `rolled-back|<clientRequestId>|<startedAt>`. If that mark write fails, no rollback starts and the original record stays.
+  - The record clears after a healthy production result, after a failed or rejected swap, or after a rollback command succeeds. It stays when the outcome is not confirmed, when the rollback command fails, or when clearing the tag fails. If a `rolled-back|...` record stays, scheduled recovery refuses to roll back a second time and new promotions refuse to start until an operator verifies the app and clears the tag.
+  - The `Clear durable swap record` step clears the record after a healthy or rolled-back promotion.
 - **Client timeout on ARM POST**: Reconcile via async polling and activity-log correlation only. No blind second swap.
 - **Deadline**: `promotion-max-wait-seconds` caps the whole promotion window. Each HTTP call uses the remaining time.
 - **`manage_deploy_slot_lifecycle`**: Stops the staging slot only after the ARM swap and the production health check both succeed. A failed deploy, a failed health check, or a rollback leaves the staging slot running.
@@ -154,6 +158,16 @@ jobs:
 
 A weekly caller can stop a staging slot that is still running. Use `.github/workflows/azure-app-service-staging-slot-idle-stop.yml`. Keep that job out of the deploy concurrency group, because a shared group cancels a deploy that is waiting. Pass `deploy-workflows`. The stop takes the web app tag `github-actions-slot-lock`, checks those workflows again, and then stops the slot. It releases the tag after the stop. A deploy workflow must take the same lock before it changes the slot.
 
-Recovery is a separate check. `azure-app-service-slot-swap-recovery-preflight.yml` reports whether metadata or production health needs reconciliation. The caller owns the schedule. The preflight does not swap and it does not stop the slot.
+## Scheduled recovery
+
+`.github/workflows/azure-app-service-swap-recovery.yml` is a reusable workflow. It reads the durable swap record and reconciles it with Azure. With no record, it does nothing. It rolls back only when the swap completed and production is unhealthy. It fails closed when the outcome is not confirmed, and it keeps the record in that case.
+
+The caller owns the schedule. Schedule one caller per environment, for example hourly. The job takes the slot mutation lock (`github-actions-slot-lock`), so it does not overlap a deployment. Before rolling back, the script marks the record `rolled-back|<clientRequestId>|<startedAt>`. A successful rollback then clears the record. If clearing the tag fails or the rollback fails after marking, the `rolled-back|...` record stays, and later runs refuse to roll back a second time until an operator checks the app and clears the tag.
+
+Known limit: a slot lock left by a dead runner blocks recovery until it is stale. `LOCK_STALE_SECONDS` defaults to 21600 seconds (6 hours). The recovery job waits up to `LOCK_WAIT_SECONDS` (180 seconds) for the lock and then fails. A rollback can be late by up to 6 hours in that case.
+
+The recovery job does not swap when the record is malformed. It fails and keeps the record for a manual check.
+
+`azure-app-service-slot-swap-recovery-preflight.yml` is a separate read-only check. It reports whether metadata or production health needs reconciliation. It does not swap and it does not stop the slot.
 
 This workflow does not switch production callers by itself. Migrate one non-production environment first.
