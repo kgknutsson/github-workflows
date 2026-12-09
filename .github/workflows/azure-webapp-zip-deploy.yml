@@ -196,7 +196,7 @@ jobs:
               --name "$WEBAPP_NAME" \
               --resource-group "$RESOURCE_GROUP" \
               "${SLOT_ARGS[@]}" \
-              --query "[0].[id,complete,status]" -o tsv 2>/dev/null || true)
+              --query "[0].{id:id,complete:complete,status:status}" -o tsv 2>/dev/null || true)
             if [[ -n "${DEPLOY_ID:-}" && "$DEPLOY_ID" != "$PREV_ID" ]]; then
               COMPLETE="${COMPLETE:-}"
               if [[ "${COMPLETE,,}" == "true" ]]; then
