@@ -197,7 +197,7 @@ jobs:
               "${SLOT_ARGS[@]}" \
               --query "[0].[id,complete,status]" -o tsv 2>/dev/null || true)
             if [[ -n "${DEPLOY_ID:-}" && "$DEPLOY_ID" != "$PREV_ID" ]]; then
-              if [[ "${COMPLETE:-}" == "true" ]]; then
+              if [[ "${COMPLETE,,}" == "true" ]]; then
                 if [[ "${STATUS:-}" == "4" ]]; then
                   echo "Deployment ${DEPLOY_ID} completed successfully on attempt ${i}/${ATTEMPTS}."
                   exit 0
