@@ -188,18 +188,10 @@ jobs:
         run: |
           set -euo pipefail
           terraform -chdir="$WORK_DIR" output -json > "$WORK_DIR/terraform-output.json"
-          python3 - "$WORK_DIR/terraform-output.json" <<'PY'
-          import json
-          import sys
-          path = sys.argv[1]
-          with open(path, encoding="utf-8") as handle:
-              data = json.load(handle)
-          for item in data.values():
-              if isinstance(item, dict) and item.get("sensitive") is True:
-                  item["value"] = None
-          with open(path, "w", encoding="utf-8") as handle:
-              json.dump(data, handle)
-          PY
+          tmp="$(mktemp)"
+          jq 'map_values(if type == "object" and .sensitive == true then .value = null else . end)' \
+            "$WORK_DIR/terraform-output.json" > "$tmp"
+          mv "$tmp" "$WORK_DIR/terraform-output.json"
 
       - name: Save Terraform output data
         if: inputs.upload_outputs
