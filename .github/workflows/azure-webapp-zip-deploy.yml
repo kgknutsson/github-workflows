@@ -167,23 +167,54 @@ jobs:
           RESOURCE_GROUP: ${{ inputs.resource-group }}
           DEPLOYMENT_SLOT: ${{ inputs.deployment-slot }}
           PACKAGE_FILE: ${{ inputs.package-artifact-filename }}
+          DEPLOY_MAX_WAIT_SECONDS: ${{ inputs.health-max-wait-seconds }}
+          POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
         run: |
           set -euo pipefail
           PACKAGE=".webapp-package/${PACKAGE_FILE}"
-          if [[ "$DEPLOYMENT_SLOT" == "production" ]]; then
-            az webapp deploy \
-              --name "$WEBAPP_NAME" \
-              --resource-group "$RESOURCE_GROUP" \
-              --src-path "$PACKAGE" \
-              --type zip
-          else
-            az webapp deploy \
-              --name "$WEBAPP_NAME" \
-              --resource-group "$RESOURCE_GROUP" \
-              --src-path "$PACKAGE" \
-              --type zip \
-              --slot "$DEPLOYMENT_SLOT"
+          SLOT_ARGS=()
+          if [[ "$DEPLOYMENT_SLOT" != "production" ]]; then
+            SLOT_ARGS=(--slot "$DEPLOYMENT_SLOT")
           fi
+          PREV_ID="$(az webapp log deployment list \
+            --name "$WEBAPP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            "${SLOT_ARGS[@]}" \
+            --query "[0].id" -o tsv 2>/dev/null || true)"
+          az webapp deploy \
+            --name "$WEBAPP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            "${SLOT_ARGS[@]}" \
+            --src-path "$PACKAGE" \
+            --type zip \
+            --async true
+          ATTEMPTS=$(( (DEPLOY_MAX_WAIT_SECONDS + POLL_INTERVAL_SECONDS - 1) / POLL_INTERVAL_SECONDS ))
+          echo "Waiting for async deployment to complete (up to ${ATTEMPTS} attempts)"
+          for ((i=1; i<=ATTEMPTS; i++)); do
+            IFS=$'\t' read -r DEPLOY_ID COMPLETE STATUS < <(az webapp log deployment list \
+              --name "$WEBAPP_NAME" \
+              --resource-group "$RESOURCE_GROUP" \
+              "${SLOT_ARGS[@]}" \
+              --query "[0].[id,complete,status]" -o tsv 2>/dev/null || true)
+            if [[ -n "${DEPLOY_ID:-}" && "$DEPLOY_ID" != "$PREV_ID" ]]; then
+              if [[ "${COMPLETE:-}" == "true" ]]; then
+                if [[ "${STATUS:-}" == "4" ]]; then
+                  echo "Deployment ${DEPLOY_ID} completed successfully on attempt ${i}/${ATTEMPTS}."
+                  exit 0
+                fi
+                echo "::error::Deployment ${DEPLOY_ID} failed with status ${STATUS:-unknown}."
+                exit 1
+              fi
+              echo "Attempt ${i}/${ATTEMPTS}: deployment ${DEPLOY_ID} in progress (status=${STATUS:-unknown})..."
+            else
+              echo "Attempt ${i}/${ATTEMPTS}: waiting for new deployment record..."
+            fi
+            if (( i < ATTEMPTS )); then
+              sleep "$POLL_INTERVAL_SECONDS"
+            fi
+          done
+          echo "::error::Timed out waiting for async deployment to complete."
+          exit 1
 
       - name: Verify deployment health
         shell: bash
