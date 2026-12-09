@@ -187,7 +187,8 @@ jobs:
             "${SLOT_ARGS[@]}" \
             --src-path "$PACKAGE" \
             --type zip \
-            --async true
+            --async true \
+            --track-status false
           ATTEMPTS=$(( (DEPLOY_MAX_WAIT_SECONDS + POLL_INTERVAL_SECONDS - 1) / POLL_INTERVAL_SECONDS ))
           echo "Waiting for async deployment to complete (up to ${ATTEMPTS} attempts)"
           for ((i=1; i<=ATTEMPTS; i++)); do
@@ -197,6 +198,7 @@ jobs:
               "${SLOT_ARGS[@]}" \
               --query "[0].[id,complete,status]" -o tsv 2>/dev/null || true)
             if [[ -n "${DEPLOY_ID:-}" && "$DEPLOY_ID" != "$PREV_ID" ]]; then
+              COMPLETE="${COMPLETE:-}"
               if [[ "${COMPLETE,,}" == "true" ]]; then
                 if [[ "${STATUS:-}" == "4" ]]; then
                   echo "Deployment ${DEPLOY_ID} completed successfully on attempt ${i}/${ATTEMPTS}."
