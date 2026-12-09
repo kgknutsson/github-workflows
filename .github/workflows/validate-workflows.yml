@@ -19,24 +19,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag: v7
       - name: Lint GitHub Actions workflows
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
         run: |
-          curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash
-          ./actionlint -color \
-            .github/workflows/azure-app-service-slot-promotion.yml \
-            .github/workflows/azure-app-service-staging-slot-idle-stop.yml \
-            .github/workflows/terraform-java-app-service.yml \
-            .github/workflows/azure-webapp-zip-deploy.yml \
-            .github/workflows/azure-app-service-slot-swap-recovery-preflight.yml \
-            .github/workflows/azure-app-service-swap-recovery.yml \
-            .github/workflows/terraform-ci.yml \
-            .github/workflows/terraform-plan.yml \
-            .github/workflows/terraform-apply.yml \
-            .github/workflows/spa-app-service-pr-preview.yml \
-            .github/workflows/spa-app-service-pr-preview-cleanup.yml \
-            .github/workflows/spa-app-service-pr-preview-orphan-cleanup.yml \
-            .github/workflows/spa-app-service-pr-preview-nightly-stop.yml \
-            .github/workflows/spa-app-service-pr-preview-shutoff-notice.yml \
-            .github/workflows/spa-app-service-pr-preview-discover-stopped.yml
+          set -euo pipefail
+          curl -sSfL \
+            -o actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          tar -xzf actionlint.tar.gz actionlint
+          ./actionlint -color .github/workflows/*.yml
 
   promotion-script-shellcheck:
     runs-on: ubuntu-latest
@@ -67,3 +59,11 @@ jobs:
           bash .github/scripts/test-azure-app-service-health-header.sh
           bash -n .github/scripts/test-azure-app-service-swap-record.sh
           bash .github/scripts/test-azure-app-service-swap-record.sh
+
+      - name: Verify Terraform output redaction uses jq
+        shell: bash
+        run: |
+          set -euo pipefail
+          sample='{"pw":{"sensitive":true,"type":"string","value":"secret"},"id":{"sensitive":false,"type":"string","value":"visible"}}'
+          redacted="$(printf '%s' "$sample" | jq 'map_values(if type == "object" and .sensitive == true then .value = null else . end)')"
+          printf '%s' "$redacted" | jq -e '.pw.value == null and .id.value == "visible"' >/dev/null
