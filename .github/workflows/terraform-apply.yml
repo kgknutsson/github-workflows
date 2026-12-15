@@ -187,6 +187,14 @@ jobs:
           ARM_STORAGE_USE_AZUREAD: true
         run: |
           set -euo pipefail
+          if ! command -v jq >/dev/null 2>&1; then
+            jq_bin="${RUNNER_TEMP}/jq"
+            curl -sSfL -o "$jq_bin" \
+              "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+            echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${jq_bin}" | sha256sum -c -
+            chmod +x "$jq_bin"
+            export PATH="${RUNNER_TEMP}:${PATH}"
+          fi
           terraform -chdir="$WORK_DIR" output -json > "$WORK_DIR/terraform-output.json"
           tmp="$(mktemp)"
           jq 'map_values(if type == "object" and .sensitive == true then .value = null else . end)' \
